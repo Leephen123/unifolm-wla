@@ -3,13 +3,14 @@
 import json
 from collections import OrderedDict
 from functools import lru_cache
+from fractions import Fraction
 from math import gcd
 from pathlib import Path
 
 import numpy as np
 import torch
 from PIL import Image, ImageOps
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, Sampler
 
 from .recolor_config import palette_colors, recolor_surfaces, resolve_palettes, resolve_training_palettes
 
@@ -277,6 +278,88 @@ def collate_examples(batch):
     return batch
 
 
+class EpochGroupSampler(Sampler):
+    """Visit the reference/all groups once and subsample ratio groups each epoch."""
+
+    def __init__(self, dataset, config, seed):
+        self.seed, self.epoch = int(seed), 0
+        groups = config["groups"]
+        reference = config["reference_group"]
+        if reference not in groups or groups[reference].get("take") is not None:
+            raise ValueError("reference_group must name a ratio group.")
+        ranges = {name: [] for name in groups}
+        starts = np.concatenate(([0], dataset.ends[:-1]))
+
+        def under(path, root):
+            root = Path(root)
+            if root.is_absolute() or ".." in root.parts or not root.parts:
+                raise ValueError(f"Sampling paths must be nonempty paths relative to train/: {root}")
+            return path == root or root in path.parents
+
+        matched_roots = {name: set() for name in groups}
+        for entry, start, end in zip(dataset.episodes, starts, dataset.ends, strict=True):
+            if "train_path" not in entry:
+                raise ValueError("epoch_sampling requires train_path in the prepared manifest.")
+            path = Path(entry["train_path"])
+            matches = []
+            for name, group in groups.items():
+                includes = group["include"]
+                if not includes:
+                    raise ValueError(f"Sampling group {name} has no include paths.")
+                for root in includes:
+                    if under(path, root):
+                        matched_roots[name].add(root)
+                if any(under(path, root) for root in includes) and not any(
+                    under(path, root) for root in group.get("exclude", [])
+                ):
+                    matches.append(name)
+            if len(matches) != 1:
+                raise ValueError(f"Expected exactly one sampling group for {path}, got {matches}.")
+            if end > start:
+                ranges[matches[0]].append(torch.arange(int(start), int(end)))
+        self.indices, ratios = {}, {}
+        for name, group in groups.items():
+            missing = set(group["include"]) - matched_roots[name]
+            if missing or not ranges[name]:
+                raise ValueError(f"Sampling group {name} has missing paths {missing} or no valid samples.")
+            self.indices[name] = torch.cat(ranges[name])
+            if group.get("take") == "all" and "ratio" not in group:
+                continue
+            if "take" in group or "ratio" not in group:
+                raise ValueError(f"Group {name} requires either take: all or a positive ratio.")
+            ratios[name] = Fraction(str(group["ratio"]))
+            if ratios[name] <= 0:
+                raise ValueError(f"Group {name} ratio must be positive.")
+        reference_count = len(self.indices[reference])
+        self.counts = {
+            name: (int(reference_count * ratios[name] / ratios[reference])
+                   if name in ratios else len(indices))
+            for name, indices in self.indices.items()
+        }
+        for name, count in self.counts.items():
+            if count < 1 or count > len(self.indices[name]):
+                raise ValueError(f"Group {name} requests {count} samples from {len(self.indices[name])}; "
+                                 "sampling is without replacement.")
+        self.summary = {name: {"available": len(self.indices[name]), "per_epoch": count}
+                        for name, count in self.counts.items()}
+
+    def __len__(self):
+        return sum(self.counts.values())
+
+    def set_epoch(self, epoch):
+        self.epoch = int(epoch)
+
+    def __iter__(self):
+        generator = torch.Generator().manual_seed(self.seed + self.epoch)
+        selected = []
+        for name, indices in self.indices.items():
+            count = self.counts[name]
+            selected.append(indices if count == len(indices) else
+                            indices[torch.randperm(len(indices), generator=generator)[:count]])
+        indices = torch.cat(selected)
+        yield from indices[torch.randperm(len(indices), generator=generator)].tolist()
+
+
 def build_full_pipeline_dataloader(cfg):
     data = cfg.datasets.vla_data
     assert list(data.image_size_wh) == [448, 320]
@@ -294,8 +377,17 @@ def build_full_pipeline_dataloader(cfg):
         prompt_mode=data.get("prompt_mode"),
         table_appearance=table_appearance,
     )
+    sampler = None
+    if data.get("epoch_sampling") is not None:
+        sampler = EpochGroupSampler(dataset, data.epoch_sampling, cfg.seed)
+        global_batch = int(data.per_device_batch_size) * int(cfg.trainer.world_size)
+        print("Epoch sampling: " + json.dumps({
+            "groups": sampler.summary, "samples": len(sampler),
+            "full_global_batches": len(sampler) // global_batch,
+            "drop_last_samples": len(sampler) % global_batch,
+        }), flush=True)
     # Accelerate shards the ordinary dataloader exactly once across ranks.
-    return DataLoader(dataset, batch_size=data.per_device_batch_size, shuffle=True,
+    return DataLoader(dataset, batch_size=data.per_device_batch_size, shuffle=sampler is None, sampler=sampler,
                       num_workers=data.num_workers, collate_fn=collate_examples,
                       drop_last=True, persistent_workers=data.num_workers > 0,
                       multiprocessing_context="spawn" if data.num_workers > 0 else None)

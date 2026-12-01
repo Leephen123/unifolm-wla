@@ -255,6 +255,8 @@ def main():
     while step < max_steps:
         loader.set_epoch(epoch)
         current_loader = accelerator.skip_first_batches(loader, batches_in_epoch) if batches_in_epoch else loader
+        if batches_in_epoch:
+            current_loader.set_epoch(epoch)
         last_end = time.perf_counter()
         window_data_seconds = 0.0
         window_model_seconds = 0.0

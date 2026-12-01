@@ -43,7 +43,7 @@ def episode_metadata(root):
 
 def discover_selection(train, prompt):
     datasets = []
-    for parent, directories, _ in os.walk(train):
+    for parent, directories, _ in os.walk(train, followlinks=True):
         directories.sort()
         root = Path(parent)
         if not (root / "meta/info.json").is_file():
@@ -53,6 +53,7 @@ def discover_selection(train, prompt):
         _, episodes = episode_metadata(root)
         datasets.append({
             "repo_id": str(root.resolve()), "episodes": len(episodes),
+            "train_path": root.relative_to(train).as_posix(),
             "frames": sum(episode["length"] for episode in episodes),
         })
     if not datasets:
@@ -172,6 +173,7 @@ def prepare(selection, selection_path, head_camera="front_head"):
                     raise FileNotFoundError(path)
             entries.append({
                 **source, "dataset": str(root), "episode_index": eid,
+                **({"train_path": dataset["train_path"]} if "train_path" in dataset else {}),
                 "videos": videos, "valid_rows": np.flatnonzero(valid).tolist(),
             })
             all_rows += frame_count
