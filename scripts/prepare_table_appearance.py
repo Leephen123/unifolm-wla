@@ -119,7 +119,12 @@ def _iter_gray_frames(video_source, frames):
         from unifolm_wla.dataloader.mpds_backend import resolve_mpds_schema
         with mp_use_device(num_threads=1):
             with MPDataset.open(path) as ds:
-                schema = resolve_mpds_schema(ds.metadata, head_camera="front_head", feature_map=feature_map)
+                schema = resolve_mpds_schema(
+                    ds.metadata,
+                    head_camera="front_head",
+                    feature_map=feature_map,
+                    require_state_action=False,
+                )
                 head_key = schema["front_head"]
                 count = 0
                 for row, (_ts, item) in enumerate(ds.select([head_key]).enumerate()):

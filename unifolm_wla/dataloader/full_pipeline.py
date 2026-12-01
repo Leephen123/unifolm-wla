@@ -320,6 +320,7 @@ class FullPipelineDataset(Dataset):
                 feature_map=feature_map,
                 row_timestamps=entry.get("row_timestamps"),
                 layout=entry.get("mpds_layout"),
+                body_cache=entry.get("mpds_body_cache"),
             )
             parquet = None
         else:
@@ -345,11 +346,12 @@ class FullPipelineDataset(Dataset):
         action = ((action - self.ao) / self.asc).astype(np.float32)
         assert action.shape == (50, 114) and np.isfinite(action).all()
         probability = self.background_recolor_probability
+        mask_row = entry["mask_rows"][row] if "mask_rows" in entry else row
         if self.table_appearance is not None:
-            images[0], appearance = self.table_appearance(images[0], entry, row)
+            images[0], appearance = self.table_appearance(images[0], entry, mask_row)
         elif probability == 1.0 or (probability > 0 and np.random.random() < probability):
             from .background_recolor import recolor_head
-            images[0] = recolor_head(images[0], entry["background_masks_parquet"], row,
+            images[0] = recolor_head(images[0], entry["background_masks_parquet"], mask_row,
                                      self.head_camera, self.recolor_palettes)
         images = [pad_resize(image) for image in images]
         default_prompt = mpds_prompt or self.prompt

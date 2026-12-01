@@ -207,10 +207,206 @@ def test_custom_feature_map_resolution():
     assert schema["state"] == "obs/state47"
     assert schema["actions"] == "act/chunk114"
 
+    wr1_meta = {
+        "features": {
+            "camera.front_head.rgb": {},
+            "camera.left_hand.rgb": {},
+            "camera.right_hand.rgb": {},
+            "task_description": {},
+        }
+    }
+    wr1_schema = resolve_mpds_schema(wr1_meta, head_camera="front_head", require_state_action=False)
+    assert wr1_schema["front_head"] == "camera.front_head.rgb"
+    assert wr1_schema["left_hand"] == "camera.left_hand.rgb"
+    assert wr1_schema["right_hand"] == "camera.right_hand.rgb"
+    assert wr1_schema["prompt"] == "task_description"
+
+
+def test_delta_yaw_v2_wr1_two_stage_end_to_end(tmp_path: Path):
+    """Test Scheme B: WR1 v1 .mpds.mp4 + mpds_to_delta_yaw 6D JSON -> WLA prepare_mpds & DataLoader."""
+    import json
+    from mpds.dataset import MPDataset
+    from mpds.device import mp_use_device
+    from scripts.prepare_mpds import prepare_mpds, write_json
+    from unifolm_wla.dataloader.mpds_backend import (
+        DELTA_YAW_JSON_FILENAME,
+        DELTA_YAW_MARKER_FIELD,
+        SELECT_11_INDICES,
+        mocap_138_to_arm_actions_102,
+    )
+
+    ds_dir = tmp_path / "wr1_v1" / "20261201-fold_jeans"
+    ds_dir.mkdir(parents=True)
+    ep0_mpds = ds_dir / "episode_0.mpds.mp4"
+    ep1_mpds = ds_dir / "episode_1.mpds.mp4"  # intentionally no JSON (simulates skipped invalid episode)
+
+    # Create 20 Hz video container (100 video frames = 5.0 s, distinct per-frame pixel values)
+    num_vid = 100
+    video_tb = Fraction(1, 20)
+    features = {
+        "camera.front_head.rgb": {"type": "video/h264", "time_base": str(video_tb)},
+        "camera.left_hand.rgb": {"type": "video/h264", "time_base": str(video_tb)},
+        "camera.right_hand.rgb": {"type": "video/h264", "time_base": str(video_tb)},
+        "task_description": {"type": "application/json", "time_base": str(video_tb)},
+    }
+    with mp_use_device(num_threads=1):
+        for p in (ep0_mpds, ep1_mpds):
+            with MPDataset.create(str(p), metadata={"features": features}) as ds:
+                for r in range(num_vid):
+                    t = video_tb * r
+                    val = (r * 2 + 10) % 240
+                    img = np.full((64, 96, 3), fill_value=val, dtype=np.uint8)
+                    ds.append(
+                        time=t,
+                        data={
+                            "camera.front_head.rgb": img,
+                            "camera.left_hand.rgb": np.full((64, 96, 3), (val + 30) % 240, dtype=np.uint8),
+                            "camera.right_hand.rgb": np.full((64, 96, 3), (val + 60) % 240, dtype=np.uint8),
+                            "task_description": ["fold the short jeans"],
+                        },
+                    )
+
+    # Build 50 Hz Freeze-V2 previous-root-yaw 6D JSON (250 body frames = 5.0 s)
+    rng = np.random.default_rng(789)
+    n_body = 250
+    body_ts = np.arange(n_body, dtype=np.float64) * 0.02
+    body_joint = rng.standard_normal((n_body, 29)).astype(np.float64) * 0.2
+    imu_6d = rng.standard_normal((n_body, 6)).astype(np.float64) * 0.3
+    hand_state = rng.standard_normal((n_body, 12)).astype(np.float64) * 0.1
+    hand_cmd = rng.standard_normal((n_body, 12)).astype(np.float64) * 0.1
+    mocap_138 = rng.standard_normal((n_body, 138)).astype(np.float64) * 0.15
+
+    # Mark body indices 60, 61, 62 as frozen (simulates repeat run + transition marker).
+    # Anchors whose future [c+1 .. c+50] intersects {60, 61, 62} must be rejected;
+    # later anchors whose 10 Hz history hits {60, 61, 62} must stay valid with state_valid=False at those slots!
+    frozen_set = {60, 61, 62}
+    records = []
+    for i in range(n_body):
+        cam_idx = min(int(np.floor(body_ts[i] * 20.0 + 1e-9)), num_vid - 1)
+        cam_ts = float(video_tb * cam_idx)
+        rec = {
+            "timestamp": float(body_ts[i]),
+            "submode": "COLLECTING",
+            "task": "fold the short jeans",
+            "subtask": "",
+            "body_joint": body_joint[i].tolist(),
+            "imu": imu_6d[i].tolist(),
+            "hand_state": hand_state[i].tolist(),
+            "hand_cmd": hand_cmd[i].tolist(),
+            "mocap": mocap_138[i].tolist(),
+            "front_head": f"camera.front_head.rgb#{cam_idx:06d}",
+            "front_head_frame_index": cam_idx,
+            "front_head_timestamp": cam_ts,
+            "left_hand": f"camera.left_hand.rgb#{cam_idx:06d}",
+            "left_hand_frame_index": cam_idx,
+            "left_hand_timestamp": cam_ts,
+            "right_hand": f"camera.right_hand.rgb#{cam_idx:06d}",
+            "right_hand_frame_index": cam_idx,
+            "right_hand_timestamp": cam_ts,
+        }
+        if i in frozen_set:
+            rec[DELTA_YAW_MARKER_FIELD] = True
+        records.append(rec)
+
+    ep0_json = ds_dir / "episode_0" / DELTA_YAW_JSON_FILENAME
+    ep0_json.parent.mkdir(parents=True, exist_ok=True)
+    ep0_json.write_text(json.dumps(records), encoding="utf-8")
+
+    # Compute reference expectations matching acc_convert...v2_long_history.py
+    seen = set()
+    ref_candidates = []
+    for i, r in enumerate(records):
+        if r["front_head"] not in seen:
+            seen.add(r["front_head"])
+            if i + 50 < n_body:
+                ref_candidates.append(i)
+    ref_retained = [c for c in ref_candidates if not any((c + 1 + k) in frozen_set for k in range(50))]
+    assert len(ref_candidates) > len(ref_retained) > 20
+
+    prep_dir = tmp_path / "wr1_prep"
+    prep_dir.mkdir()
+    manifest, stats, acc, _ = prepare_mpds(
+        tmp_path / "wr1_v1",
+        prompt=None,
+        workers=1,
+        cache_dir=prep_dir / "body",
+    )
+    assert manifest["mpds_mode"] == "delta_yaw_v2"
+    assert acc["status"] == "PASS"
+    assert acc["skipped_without_delta_yaw_json"] == 1
+    assert acc["freeze_v2_candidates"] == len(ref_candidates)
+    assert acc["freeze_v2_action_rejected"] == len(ref_candidates) - len(ref_retained)
+    assert acc["valid_anchors"] == len(ref_retained)
+
+    write_json(prep_dir / "manifest.json", manifest)
+    write_json(prep_dir / "dataset_statistics.json", stats)
+
+    ds = FullPipelineDataset(
+        prep_dir / "manifest.json",
+        prep_dir / "dataset_statistics.json",
+        history_frames=50,
+        prompt_mode="full_only",
+    )
+    assert len(ds) == len(ref_retained)
+
+    # Check anchor where center == 62 (frozen current state, valid future [63..112])!
+    # Also check a later anchor where history hits frozen_set {60, 61, 62} and pre-start padding!
+    ref_arm_102 = mocap_138_to_arm_actions_102(mocap_138)
+    for k, c in enumerate(ref_retained):
+        if c not in (ref_retained[0], ref_retained[-1]) and not (c in frozen_set) and k != len(ref_retained) // 2:
+            continue
+        ex = ds[k]
+        assert ex["lang"] == "fold the short jeans"
+        assert ex["action"].shape == (50, 114)
+        # Verify exact 102-dim arm_action ordering: [vel(3), 11*xyz(33), 11*rot6d(66)] + hand_cmd(12)
+        ref_act = np.concatenate((ref_arm_102[c + 1 : c + 51], hand_cmd[c + 1 : c + 51]), axis=-1)
+        got_act = ex["action"] * ds.asc + ds.ao
+        assert np.max(np.abs(got_act - ref_act)) < 1e-4
+
+        # Verify current state validity
+        if c in frozen_set:
+            assert not ex["state_mask"].any()
+        else:
+            raw_cur = np.concatenate((body_joint[c], imu_6d[c], hand_state[c]))
+            exp_s, exp_m = pack_state((raw_cur - ds.so) / ds.ss)
+            assert np.array_equal(ex["state_mask"], exp_m)
+            assert np.max(np.abs(ex["state"] - exp_s)) < 1e-4
+
+        # Verify 10 Hz history mask matches V2 timestamp grid + freeze exclusion
+        targets = body_ts[c] + np.arange(-50, 0, dtype=np.float64) * 0.1
+        pos = np.searchsorted(body_ts, targets, side="right") - 1
+        exp_hvalid = np.array([(p >= 0) and (int(p) not in frozen_set) for p in pos], dtype=bool)
+        got_hvalid = ex["state_history_mask"].any(axis=1)
+        assert np.array_equal(got_hvalid, exp_hvalid), (c, got_hvalid, exp_hvalid)
+
+    # Verify a later anchor specifically masks out frozen history slot(s)
+    hit_frozen_hist = False
+    for k, c in enumerate(ref_retained):
+        if c <= 65:
+            continue
+        targets = body_ts[c] + np.arange(-50, 0, dtype=np.float64) * 0.1
+        pos = np.searchsorted(body_ts, targets, side="right") - 1
+        if any(p >= 0 and int(p) in frozen_set for p in pos):
+            ex = ds[k]
+            got_hvalid = ex["state_history_mask"].any(axis=1)
+            for s_idx, p in enumerate(pos):
+                if p >= 0 and int(p) in frozen_set:
+                    assert not got_hvalid[s_idx]
+                    hit_frozen_hist = True
+            break
+    assert hit_frozen_hist, "Expected at least one anchor whose 10 Hz history hits frozen_set"
+
+    # Verify multi-worker PyTorch DataLoader
+    loader = build_dataloader(_make_cfg(prep_dir / "manifest.json", prep_dir / "dataset_statistics.json", num_workers=2), dataset_py="mpds")
+    batch = next(iter(loader))
+    assert len(batch) == 4
+    clear_mpds_caches()
+
 
 if __name__ == "__main__":
     import tempfile
     with tempfile.TemporaryDirectory() as td:
         test_custom_feature_map_resolution()
         test_packed_and_single_frame_end_to_end(Path(td))
-    print("SYNTHETIC_UNIT_TESTS_PASSED")
+        test_delta_yaw_v2_wr1_two_stage_end_to_end(Path(td))
+    print("ALL_MPDS_UNIT_TESTS_PASSED")

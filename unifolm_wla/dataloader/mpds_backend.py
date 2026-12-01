@@ -1,30 +1,61 @@
 """High-performance MPDS episode reader for UnifoLM-WLA full-pipeline training.
 
-Supports both:
+Supports three layouts:
   1. ``packed`` episodes: each frame stores pre-packed long-history state
      (100 or 200 slots of arm_state 35 + hand_state 12), state_valid,
      50-step packed actions (arm_actions 5100 + hand_actions 600), and action_valid.
   2. ``single_frame`` episodes: each frame stores per-frame state (arm 35 + hand 12,
      or combined 47) and per-frame or 50-step packed actions, supporting both
      synchronous and asynchronous multi-rate sensor timestamps.
+  3. ``delta_yaw_v2`` episodes (WR1 Data Spec v1 + ``mpds_to_delta_yaw`` two-stage):
+     reads pre-extracted Freeze-V2 previous-root-yaw 6D numeric features cached from
+     ``data_root_relative_prev_yaw_6D_v2.json`` and decodes exact camera frames
+     directly from the original ``.mpds.mp4`` / ``.mpds`` / ``.mp4`` container without
+     video re-encoding or copying.
 """
 
 from __future__ import annotations
 
 from collections import OrderedDict
 from fractions import Fraction
+import json
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 import numpy as np
 from PIL import Image
 
-# Default candidate stream names in MPDS containers (supports both WLA and openpi conventions).
+# Default candidate stream names in MPDS containers (WR1 v1, WLA, and openpi conventions).
 MPDS_CAMERA_CANDIDATES: dict[str, tuple[str, ...]] = {
-    "front_head": ("camera/front/rgb", "observation/images/front_head", "front_head"),
-    "fov_head": ("camera/fov/rgb", "observation/images/fov_head", "fov_head"),
-    "left_hand": ("camera/left/rgb", "observation/images/left_hand", "left_hand"),
-    "right_hand": ("camera/right/rgb", "observation/images/right_hand", "right_hand"),
+    "front_head": (
+        "camera.front_head.rgb",
+        "camera.front_head",
+        "camera/front/rgb",
+        "observation/images/front_head",
+        "front_head",
+    ),
+    "fov_head": (
+        "camera.fov_head.rgb",
+        "camera.fov_head",
+        "camera/fov/rgb",
+        "observation/images/fov_head",
+        "fov_head",
+    ),
+    "left_hand": (
+        "camera.left_hand.rgb",
+        "camera.left_hand",
+        "camera/left/rgb",
+        "observation/images/left_hand",
+        "left_hand",
+    ),
+    "right_hand": (
+        "camera.right_hand.rgb",
+        "camera.right_hand",
+        "camera/right/rgb",
+        "observation/images/right_hand",
+        "right_hand",
+    ),
 }
 
 MPDS_FEATURE_CANDIDATES: dict[str, tuple[str, ...]] = {
@@ -36,7 +67,7 @@ MPDS_FEATURE_CANDIDATES: dict[str, tuple[str, ...]] = {
     "actions": ("robot/g1/actions", "robot/g1/action", "actions", "action"),
     "state_valid": ("robot/g1/state_valid", "state_valid"),
     "action_valid": ("robot/g1/action_valid", "action_valid"),
-    "prompt": ("prompt/texts", "prompt", "task"),
+    "prompt": ("task_description", "prompt/texts", "prompt", "task"),
 }
 
 ACTION_STEPS = 50
@@ -47,11 +78,18 @@ PARQUET_HISTORY_SLOTS = {
     200: slice(-101, -1, 2),
 }
 
+# Constants aligned bit-for-bit with wr/.agents/skills/mpds_to_delta_yaw & V2 long-history converter.
+DELTA_YAW_JSON_FILENAME = "data_root_relative_prev_yaw_6D_v2.json"
+DELTA_YAW_MARKER_FIELD = "mocap_freeze_marker_v2"
+SELECT_11_INDICES = (0, 2, 3, 6, 7, 9, 10, 11, 12, 13, 14)
+
 # Per-worker bounded LRU caches (spawn-safe).
 _mpds_handles: OrderedDict[str, tuple[Any, dict[str, str], dict[str, Fraction]]] = OrderedDict()
 _mpds_numeric_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
+_mpds_delta_yaw_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
 _HANDLE_CACHE_SIZE = 32
 _NUMERIC_CACHE_SIZE = 32
+_DELTA_YAW_CACHE_SIZE = 64
 
 
 def _fraction_from_meta(meta_entry: dict[str, Any], default: Fraction = Fraction(1, 20)) -> Fraction:
@@ -65,6 +103,8 @@ def resolve_mpds_schema(
     metadata: dict[str, Any],
     head_camera: str = "front_head",
     feature_map: dict[str, str] | None = None,
+    *,
+    require_state_action: bool = True,
 ) -> dict[str, str]:
     """Resolve logical WLA roles to concrete MPDS feature stream names."""
     features = metadata.get("features", {})
@@ -101,19 +141,26 @@ def resolve_mpds_schema(
     if "actions" in resolved and "hand_actions" in resolved and "arm_actions" not in resolved:
         resolved["arm_actions"] = resolved.pop("actions")
 
-    has_state = ("state" in resolved) or ("arm_state" in resolved and "hand_state" in resolved)
-    has_actions = ("actions" in resolved) or ("arm_actions" in resolved and "hand_actions" in resolved)
-    if not has_state:
-        raise KeyError(f"MPDS episode lacks state streams; available={sorted(available)}")
-    if not has_actions:
-        raise KeyError(f"MPDS episode lacks action streams; available={sorted(available)}")
+    if require_state_action:
+        has_state = ("state" in resolved) or ("arm_state" in resolved and "hand_state" in resolved)
+        has_actions = ("actions" in resolved) or ("arm_actions" in resolved and "hand_actions" in resolved)
+        if not has_state:
+            raise KeyError(f"MPDS episode lacks state streams; available={sorted(available)}")
+        if not has_actions:
+            raise KeyError(f"MPDS episode lacks action streams; available={sorted(available)}")
 
     return resolved
 
 
-def _open_mpds(path: str, head_camera: str = "front_head", feature_map: dict[str, str] | None = None):
+def _open_mpds(
+    path: str,
+    head_camera: str = "front_head",
+    feature_map: dict[str, str] | None = None,
+    *,
+    require_state_action: bool = True,
+):
     """Return a cached (MPDataset, schema, time_bases) tuple with single-threaded FFmpeg decoding."""
-    cache_key = f"{path}|{head_camera}|{sorted((feature_map or {}).items())}"
+    cache_key = f"{path}|{head_camera}|{sorted((feature_map or {}).items())}|{int(require_state_action)}"
     cached = _mpds_handles.get(cache_key)
     if cached is not None:
         _mpds_handles.move_to_end(cache_key)
@@ -132,7 +179,12 @@ def _open_mpds(path: str, head_camera: str = "front_head", feature_map: dict[str
     with mp_use_device(num_threads=1):
         ds = MPDataset.open(str(path))
         meta = ds.metadata
-        schema = resolve_mpds_schema(meta, head_camera=head_camera, feature_map=feature_map)
+        schema = resolve_mpds_schema(
+            meta,
+            head_camera=head_camera,
+            feature_map=feature_map,
+            require_state_action=require_state_action,
+        )
         time_bases = {
             k: _fraction_from_meta(meta["features"][k])
             for k in meta["features"]
@@ -151,6 +203,7 @@ def clear_mpds_caches() -> None:
         except Exception:
             pass
     _mpds_numeric_cache.clear()
+    _mpds_delta_yaw_cache.clear()
 
 
 def _extract_prompt(val: Any) -> str | None:
@@ -521,6 +574,297 @@ def inspect_mpds_episode(
             }
 
 
+def mocap_138_to_arm_actions_102(mocap_138: np.ndarray) -> np.ndarray:
+    """Convert (N, 138) previous-root-yaw 6D mocap into (N, 102) WLA arm actions.
+
+    Exact vectorized equivalent of ``_single_action_to_vector`` in
+    ``acc_convert_g1_data_with_video_with_hands_ensemble_v2_long_history.py``:
+      input:  [root_delta_xyz(3), flattened 15x9 (xyz(3)+rot6d(6)) (135)]
+      output: [root_delta_xyz(3), 11-joint xyz(33), 11-joint rot6d(66)]
+    """
+    arr = np.asarray(mocap_138, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[1] != 138:
+        raise ValueError(f"Expected (N, 138) mocap_138 array, got {arr.shape}")
+    n = arr.shape[0]
+    vel = arr[:, :3]
+    rel = arr[:, 3:].reshape(n, 15, 9)[:, SELECT_11_INDICES, :]
+    rel_xyz = rel[:, :, :3].reshape(n, 33)
+    rel_rot = rel[:, :, 3:].reshape(n, 66)
+    return np.concatenate((vel, rel_xyz, rel_rot), axis=-1)
+
+
+def _parse_camera_ref(ref: Any, cam_role: str, path: Path) -> tuple[str | None, int | None]:
+    if not isinstance(ref, str) or not ref:
+        raise ValueError(f"Missing camera reference for {cam_role!r} in {path}")
+    if "#" not in ref:
+        return None, None
+    stream_name, idx_str = ref.rsplit("#", 1)
+    if idx_str.isdigit():
+        return stream_name, int(idx_str)
+    return stream_name, None
+
+
+def _load_delta_yaw_cache(cache_path: str) -> dict[str, Any]:
+    """Load and LRU-cache a prepared delta_yaw_v2 episode numeric .npz file."""
+    cached = _mpds_delta_yaw_cache.get(cache_path)
+    if cached is not None:
+        _mpds_delta_yaw_cache.move_to_end(cache_path)
+        return cached
+    if len(_mpds_delta_yaw_cache) >= _DELTA_YAW_CACHE_SIZE:
+        _mpds_delta_yaw_cache.popitem(last=False)
+    with np.load(cache_path, allow_pickle=False) as z:
+        data = {
+            "state47": np.asarray(z["state47"], dtype=np.float64),
+            "action114": np.asarray(z["action114"], dtype=np.float64),
+            "body_timestamps": np.asarray(z["body_timestamps"], dtype=np.float64),
+            "frozen": np.asarray(z["frozen"], dtype=bool),
+            "centers": np.asarray(z["centers"], dtype=np.int64),
+            "cam_frame_indices": np.asarray(z["cam_frame_indices"], dtype=np.int64),
+            "cam_ts_num": np.asarray(z["cam_ts_num"], dtype=np.int64),
+            "cam_ts_den": np.asarray(z["cam_ts_den"], dtype=np.int64),
+            "cam_keys": [str(x) for x in z["cam_keys"].tolist()],
+            "anchor_tasks": [str(x) for x in z["anchor_tasks"].tolist()],
+        }
+    _mpds_delta_yaw_cache[cache_path] = data
+    return data
+
+
+def _write_npz_atomic(path: Path, **arrays: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(mode="wb", dir=path.parent, suffix=".npz", delete=False) as tmp:
+        tmp_path = Path(tmp.name)
+    try:
+        np.savez(tmp_path, **arrays)
+        tmp_path.replace(path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def inspect_delta_yaw_mpds_episode(
+    mpds_path: str | Path,
+    delta_yaw_json_path: str | Path,
+    *,
+    head_camera: str = "front_head",
+    feature_map: dict[str, str] | None = None,
+    cache_npz_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Inspect a paired (MPDS video container, data_root_relative_prev_yaw_6D_v2.json) episode.
+
+    Implements the exact Freeze-V2 anchor filtering, 11-keypoint 102-dim action extraction,
+    47-dim state assembly, and 10 Hz timestamp-grid semantics of
+    ``wr/.agents/skills/mpds_to_delta_yaw`` + V2 long-history LeRobot conversion, while
+    keeping videos untouched inside the original MPDS container (zero decode / zero copy).
+    """
+    mpds_p = Path(mpds_path).resolve()
+    json_p = Path(delta_yaw_json_path).resolve()
+    raw_records = json.loads(json_p.read_text(encoding="utf-8"))
+    if not isinstance(raw_records, list) or not raw_records:
+        raise ValueError(f"Expected non-empty JSON record list: {json_p}")
+
+    records = [row for row in raw_records if row.get("submode", "COLLECTING") == "COLLECTING"]
+    n_body = len(records)
+    if n_body <= ACTION_STEPS:
+        return {
+            "path": str(mpds_p),
+            "delta_yaw_json": str(json_p),
+            "layout": "delta_yaw_v2",
+            "num_frames": 0,
+            "head_video_frames": 0,
+            "valid_rows": [],
+            "head_frame_indices": [],
+            "current_states": np.zeros((0, 47), dtype=np.float64),
+            "current_state_valid": np.zeros((0,), dtype=bool),
+            "valid_actions": np.zeros((0, ACTION_STEPS, 114), dtype=np.float64),
+            "prompt": None,
+            "body_cache": None,
+            "filter_stats": {"candidates": 0, "action_rejected": 0, "retained": 0},
+        }
+
+    # 1. Validate & stack 50 Hz body arrays
+    body_timestamps = np.asarray([float(r["timestamp"]) for r in records], dtype=np.float64)
+    if not np.isfinite(body_timestamps).all() or not np.all(np.diff(body_timestamps) > 0):
+        raise ValueError(f"Non-finite or non-increasing body timestamps in {json_p}")
+
+    body_joint = np.asarray([r["body_joint"] for r in records], dtype=np.float64)
+    imu_6d = np.asarray([r["imu"] for r in records], dtype=np.float64)
+    hand_state = np.asarray([r["hand_state"] for r in records], dtype=np.float64)
+    hand_cmd = np.asarray([r["hand_cmd"] for r in records], dtype=np.float64)
+    mocap_138 = np.asarray([r["mocap"] for r in records], dtype=np.float64)
+    if body_joint.shape != (n_body, 29):
+        raise ValueError(f"Expected body_joint ({n_body}, 29), got {body_joint.shape} in {json_p}")
+    if imu_6d.shape != (n_body, 6):
+        raise ValueError(f"Expected imu ({n_body}, 6), got {imu_6d.shape} in {json_p}")
+    if hand_state.shape != (n_body, 12):
+        raise ValueError(f"Expected hand_state ({n_body}, 12), got {hand_state.shape} in {json_p}")
+    if hand_cmd.shape != (n_body, 12):
+        raise ValueError(f"Expected hand_cmd ({n_body}, 12), got {hand_cmd.shape} in {json_p}")
+    if mocap_138.shape != (n_body, 138):
+        raise ValueError(f"Expected mocap ({n_body}, 138), got {mocap_138.shape} in {json_p}")
+    for name, arr in (
+        ("body_joint", body_joint),
+        ("imu", imu_6d),
+        ("hand_state", hand_state),
+        ("hand_cmd", hand_cmd),
+        ("mocap", mocap_138),
+    ):
+        if not np.isfinite(arr).all():
+            raise ValueError(f"Non-finite values in {name} in {json_p}")
+
+    state47 = np.concatenate((body_joint, imu_6d, hand_state), axis=-1)  # (N, 47)
+    arm_actions_102 = mocap_138_to_arm_actions_102(mocap_138)            # (N, 102)
+    action114 = np.concatenate((arm_actions_102, hand_cmd), axis=-1)     # (N, 114)
+    frozen = np.asarray([r.get(DELTA_YAW_MARKER_FIELD) is True for r in records], dtype=bool)
+
+    # 2. Candidate 20 Hz image anchors (first occurrence of each unique head camera ref)
+    #    with consecutive-grouping validation matching split_front_and_body + candidate_centers.
+    seen_head: set[str] = set()
+    candidate_list: list[int] = []
+    prev_head_ref: str | None = None
+    for idx, row in enumerate(records):
+        head_ref = row.get(head_camera) if head_camera != "front_head" else row.get("front_head", row.get("front"))
+        if not isinstance(head_ref, str) or not head_ref:
+            raise ValueError(f"Record {idx} lacks {head_camera!r} reference in {json_p}")
+        if head_ref != prev_head_ref:
+            if head_ref in seen_head:
+                raise ValueError(f"Non-contiguous duplicate {head_camera!r} reference {head_ref!r} in {json_p}")
+            seen_head.add(head_ref)
+            if idx + ACTION_STEPS < n_body:
+                candidate_list.append(idx)
+            prev_head_ref = head_ref
+
+    # Freeze V2 future-action filter: reject anchor if any of [center+1 .. center+50] is frozen
+    prefix = np.r_[0, np.cumsum(frozen, dtype=np.int64)]
+    retained_centers = [c for c in candidate_list if prefix[c + ACTION_STEPS + 1] == prefix[c + 1]]
+    n_retained = len(retained_centers)
+    filter_stats = {
+        "candidates": len(candidate_list),
+        "action_rejected": len(candidate_list) - n_retained,
+        "retained": n_retained,
+    }
+
+    # 3. Resolve exact MPDS camera streams & Fraction timestamps without decoding video pixels
+    cam_roles = (head_camera, "left_hand", "right_hand")
+    from mpds.dataset import MPDataset
+    from mpds.device import mp_use_device
+
+    with mp_use_device(num_threads=1):
+        with MPDataset.open(str(mpds_p)) as ds:
+            meta = ds.metadata
+            features = meta.get("features", {})
+            fallback_schema = resolve_mpds_schema(
+                meta,
+                head_camera=head_camera,
+                feature_map=feature_map,
+                require_state_action=False,
+            )
+
+            # Prefer explicit stream names embedded in JSON refs (e.g. "camera.front_head.rgb#000012")
+            cam_keys: list[str] = []
+            sample_row = records[retained_centers[0]] if retained_centers else records[0]
+            for role in cam_roles:
+                ref_val = sample_row.get(role) if role != "front_head" else sample_row.get("front_head", sample_row.get("front"))
+                ref_stream, _ = _parse_camera_ref(ref_val, role, json_p)
+                if feature_map and role in feature_map and feature_map[role]:
+                    cam_key = feature_map[role]
+                elif ref_stream and ref_stream in features:
+                    cam_key = ref_stream
+                else:
+                    cam_key = fallback_schema[role]
+                cam_keys.append(cam_key)
+
+            cam_timelines = [list(ds.select([k]).timeline) for k in cam_keys]
+
+    head_video_frames = len(cam_timelines[0])
+    cam_frame_indices = np.zeros((n_retained, 3), dtype=np.int64)
+    cam_ts_num = np.zeros((n_retained, 3), dtype=np.int64)
+    cam_ts_den = np.ones((n_retained, 3), dtype=np.int64)
+    anchor_tasks: list[str] = []
+
+    for out_i, center in enumerate(retained_centers):
+        row = records[center]
+        task_val = _extract_prompt(row.get("task")) or ""
+        anchor_tasks.append(task_val)
+        for ci, role in enumerate(cam_roles):
+            ref_val = row.get(role) if role != "front_head" else row.get("front_head", row.get("front"))
+            _, parsed_idx = _parse_camera_ref(ref_val, role, json_p)
+            idx_key = f"{role}_frame_index"
+            if idx_key in row and row[idx_key] is not None:
+                cidx = int(row[idx_key])
+                if parsed_idx is not None and cidx != parsed_idx:
+                    raise ValueError(
+                        f"Mismatched {role} frame index ({cidx} vs ref {ref_val!r}) at center {center} in {json_p}"
+                    )
+            elif parsed_idx is not None:
+                cidx = parsed_idx
+            else:
+                raise ValueError(f"Missing {idx_key} for {role!r} at center {center} in {json_p}")
+
+            tl = cam_timelines[ci]
+            if not (0 <= cidx < len(tl)):
+                raise IndexError(
+                    f"Camera {role!r} frame index {cidx} out of range [0, {len(tl)}) for {mpds_p}"
+                )
+            t_frac = tl[cidx]
+            ts_key = f"{role}_timestamp"
+            if ts_key in row and row[ts_key] is not None:
+                if abs(float(t_frac) - float(row[ts_key])) > 1e-2:
+                    raise ValueError(
+                        f"Timestamp mismatch for {role!r} frame {cidx}: "
+                        f"MPDS={float(t_frac):.6f}s vs JSON={float(row[ts_key]):.6f}s ({mpds_p} vs {json_p})"
+                    )
+            cam_frame_indices[out_i, ci] = cidx
+            cam_ts_num[out_i, ci] = t_frac.numerator
+            cam_ts_den[out_i, ci] = t_frac.denominator
+
+    centers_arr = np.asarray(retained_centers, dtype=np.int64)
+    if n_retained > 0:
+        cur_states = state47[centers_arr]
+        cur_state_valid = ~frozen[centers_arr]
+        valid_actions = np.stack(
+            [action114[c + 1 : c + ACTION_STEPS + 1] for c in retained_centers],
+            axis=0,
+        )
+    else:
+        cur_states = np.zeros((0, 47), dtype=np.float64)
+        cur_state_valid = np.zeros((0,), dtype=bool)
+        valid_actions = np.zeros((0, ACTION_STEPS, 114), dtype=np.float64)
+
+    cache_out_str: str | None = None
+    if cache_npz_path is not None and n_retained > 0:
+        cache_p = Path(cache_npz_path).resolve()
+        _write_npz_atomic(
+            cache_p,
+            state47=state47.astype(np.float32),
+            action114=action114.astype(np.float32),
+            body_timestamps=body_timestamps,
+            frozen=frozen,
+            centers=centers_arr.astype(np.int32),
+            cam_frame_indices=cam_frame_indices.astype(np.int32),
+            cam_ts_num=cam_ts_num,
+            cam_ts_den=cam_ts_den,
+            cam_keys=np.asarray(cam_keys),
+            anchor_tasks=np.asarray(anchor_tasks),
+        )
+        cache_out_str = str(cache_p)
+
+    first_prompt = next((t for t in anchor_tasks if t), None)
+    return {
+        "path": str(mpds_p),
+        "delta_yaw_json": str(json_p),
+        "layout": "delta_yaw_v2",
+        "num_frames": n_retained,
+        "head_video_frames": head_video_frames,
+        "valid_rows": list(range(n_retained)),
+        "head_frame_indices": cam_frame_indices[:, 0].tolist(),
+        "current_states": cur_states,
+        "current_state_valid": cur_state_valid,
+        "valid_actions": valid_actions,
+        "prompt": first_prompt,
+        "body_cache": cache_out_str,
+        "filter_stats": filter_stats,
+    }
+
+
 def read_mpds_sample(
     path: str,
     row: int,
@@ -530,6 +874,7 @@ def read_mpds_sample(
     feature_map: dict[str, str] | None = None,
     row_timestamps: list[str] | None = None,
     layout: str | None = None,
+    body_cache: str | None = None,
 ) -> tuple[list[Image.Image], np.ndarray, bool, np.ndarray, np.ndarray | None, np.ndarray | None, str | None]:
     """Read one training sample from an MPDS episode.
 
@@ -537,6 +882,54 @@ def read_mpds_sample(
       (images_pil_rgb_list, raw_state47, state_is_valid, action_50x114,
        history_raw_50x47_or_None, history_valid_50_or_None, prompt_or_None)
     """
+    if layout == "delta_yaw_v2":
+        if not body_cache:
+            raise ValueError(f"delta_yaw_v2 MPDS entry requires mpds_body_cache: {path}")
+        cache = _load_delta_yaw_cache(body_cache)
+        ds, _schema, time_bases = _open_mpds(
+            path,
+            head_camera=head_camera,
+            feature_map=feature_map,
+            require_state_action=False,
+        )
+        images: list[Image.Image] = []
+        cam_keys = cache["cam_keys"]
+        ts_num = cache["cam_ts_num"][row]
+        ts_den = cache["cam_ts_den"][row]
+        for ci in range(3):
+            cam_key = cam_keys[ci]
+            t_cam = Fraction(int(ts_num[ci]), int(ts_den[ci]))
+            cam_tb = time_bases[cam_key]
+            raw_img = _read_single_frame_at_time(ds, cam_key, t_cam, cam_tb)
+            arr = np.asarray(raw_img, dtype=np.uint8)
+            if arr.ndim != 3 or arr.shape[2] != 3:
+                raise ValueError(f"Expected HxWx3 RGB image from {cam_key}, got {arr.shape}")
+            images.append(Image.fromarray(arr, mode="RGB"))
+
+        c = int(cache["centers"][row])
+        state47 = cache["state47"]
+        frozen = cache["frozen"]
+        raw_state = state47[c]
+        state_ok = not bool(frozen[c])
+        action = cache["action114"][c + 1 : c + ACTION_STEPS + 1]
+
+        hist_raw = hist_valid = None
+        if history_frames:
+            assert history_frames == HISTORY_FRAMES, f"Expected history_frames=50, got {history_frames}"
+            body_ts = cache["body_timestamps"]
+            # Exact match to V2 long-history 10 Hz timestamp grid + PARQUET_HISTORY_SLOTS[100] = [-5.0..-0.1]
+            offsets = np.arange(-HISTORY_FRAMES, 0, dtype=np.float64) * HISTORY_STEP_SEC
+            targets = body_ts[c] + offsets
+            pos = np.searchsorted(body_ts, targets, side="right") - 1
+            safe = np.maximum(pos, 0)
+            hist_valid = (pos >= 0) & (~frozen[safe])
+            hist_raw = state47[safe].copy()
+            hist_raw[~hist_valid] = 0.0
+
+        anchor_tasks = cache["anchor_tasks"]
+        prompt = anchor_tasks[row] if (row < len(anchor_tasks) and anchor_tasks[row]) else None
+        return images, raw_state, state_ok, action, hist_raw, hist_valid, prompt
+
     ds, schema, time_bases = _open_mpds(path, head_camera=head_camera, feature_map=feature_map)
     head_key = schema[head_camera]
     head_tb = time_bases[head_key]
@@ -548,7 +941,7 @@ def read_mpds_sample(
     t_f64 = float(t)
 
     # 1. Decode the 3 camera frames at anchor timestamp t
-    images: list[Image.Image] = []
+    images = []
     for cam_role in (head_camera, "left_hand", "right_hand"):
         cam_key = schema[cam_role]
         cam_tb = time_bases[cam_key]
