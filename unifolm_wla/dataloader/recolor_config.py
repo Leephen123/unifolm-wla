@@ -71,6 +71,23 @@ def _validate_color(color, label):
     return result
 
 
+def _validate_surface(value, label):
+    if isinstance(value, Mapping) and "texture" in value:
+        _require_keys(value, ("texture",), label)
+        if not isinstance(value["texture"], str) or not value["texture"]:
+            raise ValueError(f"{label}.texture must be an image path.")
+        path = RECOLOR_CONFIG / value["texture"]
+        if not path.is_file():
+            raise FileNotFoundError(path)
+        return {"texture": value["texture"]}
+    if isinstance(value, Mapping) and "preserve" in value:
+        _require_keys(value, ("preserve",), label)
+        if value["preserve"] is not True:
+            raise ValueError(f"{label}.preserve must be true.")
+        return {"preserve": True}
+    return _validate_color(value, label)
+
+
 def resolve_palettes(camera, names=None, *, saved=None):
     surfaces = recolor_surfaces(camera)
     if names is None:
@@ -92,7 +109,7 @@ def resolve_palettes(camera, names=None, *, saved=None):
         else:
             palette = saved[name]
             _require_keys(palette, surfaces, label)
-        result[name] = {surface: _validate_color(palette[surface], f"{label}.{surface}") for surface in surfaces}
+        result[name] = {surface: _validate_surface(palette[surface], f"{label}.{surface}") for surface in surfaces}
     return result
 
 
@@ -107,6 +124,10 @@ def resolve_training_palettes(data):
 def palette_colors(camera, palettes):
     surfaces = recolor_surfaces(camera)
     return tuple(
-        tuple((tuple(palette[surface]["dark_rgb"]), tuple(palette[surface]["light_rgb"])) for surface in surfaces)
+        tuple(
+            dict(palette[surface]) if "texture" in palette[surface] or "preserve" in palette[surface]
+            else (tuple(palette[surface]["dark_rgb"]), tuple(palette[surface]["light_rgb"]))
+            for surface in surfaces
+        )
         for palette in palettes.values()
     )

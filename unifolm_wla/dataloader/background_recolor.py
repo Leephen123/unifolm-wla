@@ -6,7 +6,7 @@ from io import BytesIO
 import numpy as np
 from PIL import Image
 
-from .recolor_config import mask_fields
+from .recolor_config import RECOLOR_CONFIG, mask_fields
 
 LUMINANCE = np.array((0.2126, 0.7152, 0.0722), dtype=np.float32)
 
@@ -37,6 +37,12 @@ def _feather_weights(mask):
     return weights[mask].astype(np.float32)[:, None]
 
 
+@lru_cache(maxsize=8)
+def _texture_image(path):
+    with Image.open(path) as image:
+        return image.convert("RGB")
+
+
 def recolor_head(image, parquet_path, row, camera, palettes):
     """Change the two masked surfaces at native resolution before pad/resize."""
     fields = mask_fields(camera)
@@ -49,13 +55,24 @@ def recolor_head(image, parquet_path, row, camera, palettes):
     image = image.convert("RGB")
     output = np.array(image)
     colors = palettes[0] if len(palettes) == 1 else palettes[np.random.randint(len(palettes))]
-    for mask, (dark, light) in zip((surface, floor), colors, strict=True):
+    for mask, style in zip((surface, floor), colors, strict=True):
         if not mask.any():
             continue
-        dark, light = np.asarray(dark, np.float32), np.asarray(light, np.float32)
+        if isinstance(style, dict) and style.get("preserve"):
+            continue
         selected = output[mask].astype(np.float32)
-        luminance = (selected @ LUMINANCE)[:, None] / 255
-        desired = dark + luminance * (light - dark)
+        if isinstance(style, dict) and "texture" in style:
+            # Fit the complete texture to this surface's bounding box.
+            ys, xs = np.nonzero(mask)
+            left, top = xs.min(), ys.min()
+            size = (int(xs.max() - left + 1), int(ys.max() - top + 1))
+            texture = _texture_image(str(RECOLOR_CONFIG / style["texture"]))
+            resized = np.asarray(texture.resize(size, Image.Resampling.BILINEAR))
+            desired = resized[ys - top, xs - left].astype(np.float32)
+        else:
+            dark, light = (np.asarray(color, np.float32) for color in style)
+            luminance = (selected @ LUMINANCE)[:, None] / 255
+            desired = dark + luminance * (light - dark)
         alpha = _feather_weights(mask)
         output[mask] = np.rint(selected * (1 - alpha) + desired * alpha)
     return Image.fromarray(output)
