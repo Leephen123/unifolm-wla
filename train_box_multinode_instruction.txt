@@ -1,0 +1,42 @@
+cd /storage/wangdonglinLab/weizhenyu/zbh/unifolm-wla
+
+# 默认：两机，每机 8 卡；通过 sbatch 分配节点，srun + torchrun 启动训练。
+# mix 配置：每卡 batch=64，两机共 16 卡，总 batch=1024。
+# 以下命令会正式提交训练；编辑脚本和阅读说明不会提交任务。
+bash train_box_multinode.sh
+
+# 指定两台 H100：
+bash train_box_multinode.sh --nodes=2 --nodelist=nv-h100-010,nv-h100-011
+
+# 指定四台 H100（每卡 batch=64，总 batch 会变成 2048）：
+bash train_box_multinode.sh --nodes=4 --nodelist=nv-h100-010,nv-h100-011,nv-h100-012,nv-h100-013
+
+# 四机保持总 batch=1024：
+bash train_box_multinode.sh --nodes=4 --nodelist=nv-h100-010,nv-h100-011,nv-h100-012,nv-h100-013 --batch-size 32
+
+# 默认配置（--config 支持相对于项目根目录的路径或绝对路径）：
+# runs/wla_1013-1113_fold_the_short_jeans_mix_glove_recolor/config.yaml
+bash train_box_multinode.sh --config runs/wla_1013-1113_fold_the_short_jeans_mix_glove_recolor/config.yaml --nodes=4 --nodelist=nv-h100-031,nv-h100-015,nv-h100-010,nv-h100-011
+
+# 恢复训练：必须指定完整且仍保留优化器状态的 checkpoint 目录。
+# 将下方 20000 替换为实际 checkpoint 步数目录。
+# bash train_box_multinode.sh --nodes=2 --resume /storage/wangdonglinLab/weizhenyu/zbh/unifolm-wla/runs/wla_1013-1113_fold_the_short_jeans_mix_glove_recolor/checkpoints/20000
+
+# 单机两步 smoke，单独保存，避免写入正式训练输出：
+# bash train_box_multinode.sh --nodes=1 --smoke-steps 2 --output /storage/wangdonglinLab/weizhenyu/zbh/unifolm-wla/runs/wla_mix_smoke
+
+# 日志：logs/slurm-wla-<时间>-<jobid>.out / .err
+# 持久编译缓存：logs/compile_cache/<机器名>/{triton,inductor,torch_extensions}/。
+# 启动时恢复到节点本地 /tmp/wla-compile-<jobid>-<节点序号>-<随机后缀>/，实际编译只写本地。
+# torchrun 退出后同步回 logs；收到 TERM/INT 时先等待训练进程退出再同步。
+# 持久目录不含 job ID，后续任务可复用；SIGKILL 无法触发退出同步，本地缓存不自动删除。
+# 代码、输入形状、GPU 或软件版本变化时，仍可能产生新的编译和 AUTOTUNE。
+# 默认权重：runs/wla_1013-1113_fold_the_short_jeans_mix_glove_recolor/checkpoints/
+# 默认评测：runs/wla_1013-1113_fold_the_short_jeans_mix_glove_recolor/validation-optimized/
+# --output PATH 可以覆盖默认输出根目录。
+# 默认启用 W&B 离线记录：训练/验证指标写入 <output_dir>/wandb/offline-run-*/。
+# 离线模式无需联网登录，wandb-run.json 记录 run ID、mode 和本地目录。
+# 如需在线，先准备自己的认证，再运行：
+# WANDB_MODE=online WANDB_ENTITY=<自己的entity> bash train_box_multinode.sh --nodes=2
+# 提交前应确认当前 shell 能运行 sbatch、srun、scontrol。
+# 查看帮助（不会提交任务）：bash train_box_multinode.sh --help
