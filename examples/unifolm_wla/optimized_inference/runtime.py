@@ -37,6 +37,8 @@ class Core(nn.Module):
         super().__init__()
         self.batch_size = batch_size
         self.state_frames = 1 + int(cfg.datasets.vla_data.get("history_frames", 0))
+        self.hand_ee_pose_input = bool(cfg.datasets.vla_data.get("hand_ee_pose_input", False))
+        self.state_width = 65 if self.hand_ee_pose_input else 60
         config = AutoConfig.from_pretrained(cfg.framework.qwenvl.base_vlm, local_files_only=True)
         config._attn_implementation = 'sdpa'
         config.text_config._attn_implementation = 'sdpa'
@@ -44,7 +46,7 @@ class Core(nn.Module):
         with no_init_weights():
             self.backbone = Qwen3VLModel(config).to(dtype=torch.bfloat16)
         self.projector = nn.Module()
-        self.projector.net = nn.Sequential(nn.Linear(120,2560),nn.SiLU(),nn.Linear(2560,2560))
+        self.projector.net = nn.Sequential(nn.Linear(2*self.state_width,2560),nn.SiLU(),nn.Linear(2560,2560))
         self.head = MMDiTFlowmatchingActionHead(cfg)
         self.to(device='cuda', dtype=torch.bfloat16)
         weights = source_model.state_dict()
@@ -69,8 +71,10 @@ class Core(nn.Module):
         for name, section, key in [('state_offset','state','offset'),('state_scale','state','scale'),
                                     ('action_offset','action','offset'),('action_scale','action','scale')]:
             self.register_buffer(name, torch.tensor(statistics[section][key], device='cuda', dtype=torch.float32))
-        self.register_buffer('state_slots', torch.tensor(STATE_SLOTS, device='cuda'))
-        mask = torch.zeros(self.batch_size,self.state_frames,60,device='cuda');mask[:,:,self.state_slots] = 1
+        from unifolm_wla.dataloader.full_pipeline import WRIST_STATE_SLOTS
+        slots = WRIST_STATE_SLOTS if self.hand_ee_pose_input else STATE_SLOTS
+        self.register_buffer('state_slots', torch.tensor(slots, device='cuda'))
+        mask = torch.zeros(self.batch_size,self.state_frames,self.state_width,device='cuda');mask[:,:,self.state_slots] = 1
         self.register_buffer('state_mask', mask)
         self.register_buffer('body_ids', torch.ones(batch_size,device='cuda',dtype=torch.long))
         self.register_buffer('action_mask', torch.ones(batch_size,50,114,device='cuda'))
@@ -110,8 +114,12 @@ class Core(nn.Module):
         return visual.merger(hidden), features
 
     def text(self, images, deepstack, state, history_valid):
-        state47 = ((state - self.state_offset) / self.state_scale) * history_valid[:,:,None]
-        state60 = torch.zeros(self.batch_size,self.state_frames,60,device=state.device).index_copy(2,self.state_slots,state47)
+        state47 = (state - self.state_offset) / self.state_scale
+        if self.hand_ee_pose_input:
+            from unifolm_wla.dataloader.g1_wrist_fk import compute_wrist_fk18_torch
+            state47 = torch.cat((state47, compute_wrist_fk18_torch(state[..., :35])), dim=-1)
+        state47 = state47 * history_valid[:,:,None]
+        state60 = torch.zeros(self.batch_size,self.state_frames,self.state_width,device=state.device).index_copy(2,self.state_slots,state47)
         state_embedding = self.projector.net(torch.cat((state60,self.state_mask * history_valid[:,:,None]),-1).to(torch.bfloat16))
         hidden = self.text_embeddings.index_copy(1,self.image_indices,images.reshape(self.batch_size,420,-1))
         hidden = hidden.index_copy(1,self.state_indices,state_embedding)

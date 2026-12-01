@@ -22,6 +22,11 @@ def load_base(model, path):
     target = model.state_dict()
     assert set(weights) == set(target), {"missing": sorted(set(target) - set(weights)),
                                        "unexpected": sorted(set(weights) - set(target))}
+    if model.config.datasets.vla_data.get("hand_ee_pose_input", False):
+        from unifolm_wla.model.modules.projector.robot_state import expand_wrist_projector_weight
+        key = "qwen_vl_interface.model.robot_state_projector.net.0.weight"
+        if weights[key].shape[1] == 120:
+            weights[key] = expand_wrist_projector_weight(weights[key])
     mismatches = {k for k in weights if weights[k].shape != target[k].shape}
     if not mismatches:
         model.load_state_dict(weights, strict=True)

@@ -150,6 +150,9 @@ class _QWen3_VL_Interface(nn.Module):
 
         state_dict = load_robot_state_projector_state_dict(load_from) if load_from else {}
         if state_dict:
+            if input_dim == 130 and state_dict["net.0.weight"].shape[1] == 120:
+                from unifolm_wla.model.modules.projector.robot_state import expand_wrist_projector_weight
+                state_dict["net.0.weight"] = expand_wrist_projector_weight(state_dict["net.0.weight"])
             projector.load_state_dict(state_dict, strict=False)
             logger.info(
                 f"[QWen3] loaded robot_state_projector weights ({len(state_dict)} tensors) "

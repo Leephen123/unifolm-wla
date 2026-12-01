@@ -36,7 +36,7 @@ def native_actions(canonical_actions):
 
 class TrainingValidation:
     def __init__(self, cfg, accelerator, out):
-        from unifolm_wla.dataloader.full_pipeline import cameras_for_head, pack_state, pad_resize, read_frame
+        from unifolm_wla.dataloader.full_pipeline import cameras_for_head, pack_state, pad_resize, read_frame, normalized_state
         self.accelerator, self.cfg = accelerator, cfg
         head_camera = cfg.datasets.vla_data.get("head_camera", "front_head")
         self.cameras = cameras_for_head(head_camera)
@@ -51,6 +51,7 @@ class TrainingValidation:
             raise ValueError(f"Validation reference does not match head camera {head_camera}.")
         stats = read_json(cfg.datasets.vla_data.statistics_path)["full_pipeline"]
         so, ss = (np.asarray(stats["state"][k], dtype=np.float32) for k in ("offset", "scale"))
+        hand_ee_pose_input = cfg.datasets.vla_data.get("hand_ee_pose_input", False)
         self.ao, self.asc = (np.asarray(stats["action"][k], dtype=np.float32) for k in ("offset", "scale"))
         self.prompt = read_json(cfg.datasets.vla_data.manifest_path)["prompt"]
         self.episodes = list(cfg.validation.episodes)
@@ -72,7 +73,7 @@ class TrainingValidation:
             targets = native_actions(entry["targets"]).reshape(-1, 50, 114)
             examples = []
             for k, anchor in enumerate(entry["anchors"]):
-                state, mask = pack_state((entry["states"][anchor] - so) / ss)
+                state, mask = pack_state(normalized_state(entry["states"][anchor], so, ss, hand_ee_pose_input))
                 images = [pad_resize(read_frame(str(self.dataset / f"videos/chunk-000/{camera}/episode_{eid:06d}.mp4"), int(anchor)))
                           for camera, _ in self.cameras]
                 examples.append(dict(image=images, image_roles=[role for _, role in self.cameras], lang=self.prompt,
@@ -84,7 +85,7 @@ class TrainingValidation:
                 segment = next(s for s in entry['segments'] if s['frame_start'] <= anchor < s['frame_stop_exclusive'])
                 rows, valid = history_rows(int(anchor), segment['frame_start'])
                 raw = entry['states'][rows]
-                examples[k]['state_history'], examples[k]['state_history_mask'] = pack_history(raw, valid, so, ss)
+                examples[k]['state_history'], examples[k]['state_history_mask'] = pack_history(raw, valid, so, ss, hand_ee_pose_input)
                 raw_history.append(np.concatenate((raw, entry['states'][anchor][None]), axis=0))
                 history_valid.append(np.concatenate((valid, [True])))
             raw_history, history_valid = np.asarray(raw_history), np.asarray(history_valid)

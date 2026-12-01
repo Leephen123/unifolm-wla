@@ -236,14 +236,15 @@ class Qwen_MMDiT(baseframework):
         # Optional robot-state projector: inject state into the VLM token embedding.
         rsp_cfg = self.config.framework.get("robot_state_projector", {})
         if self._use_state_projector:
+            projector_input_dim = 130 if self.config.datasets.vla_data.get("hand_ee_pose_input", False) else 120
             self.qwen_vl_interface.attach_robot_state_projector(
-                input_dim=int(rsp_cfg.get("input_dim", 120)),
+                input_dim=projector_input_dim,
                 projector_hidden_size=rsp_cfg.get("projector_hidden_size"),
                 load_from=rsp_cfg.get("load_from") or self.config.framework.qwenvl.get("base_vlm"),
             )
             logger.info(
                 f"[QwenMMDiT] robot_state_projector enabled "
-                f"(input_dim={int(rsp_cfg.get('input_dim', 120))}, co-trained)"
+                f"(input_dim={projector_input_dim}, co-trained)"
             )
 
     def _build_projector_state(self, examples: list) -> Optional[torch.Tensor]:

@@ -65,6 +65,18 @@ MODEL_MANAGED_MM_KEYS = [
 ]
 
 
+def expand_wrist_projector_weight(weight):
+    """Map legacy state60/mask60 columns to state65/mask65; new FK columns start at zero."""
+    from unifolm_wla.dataloader.full_pipeline import STATE_SLOTS
+    if weight.ndim != 2 or weight.shape[1] != 120:
+        raise ValueError(f"Expected legacy projector weight with 120 inputs, got {weight.shape}")
+    slots = torch.as_tensor(STATE_SLOTS, device=weight.device)
+    expanded = weight.new_zeros((weight.shape[0], 130))
+    expanded[:, slots] = weight[:, slots]
+    expanded[:, 65 + slots] = weight[:, 60 + slots]
+    return expanded
+
+
 class RobotStateProjector(nn.Module):
 
     def __init__(self, state_dim: int, hidden_size: int, projector_hidden_size: int = None):

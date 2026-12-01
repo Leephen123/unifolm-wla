@@ -21,6 +21,17 @@ STATE_SLOTS = np.array(list(range(48, 54)) + list(range(54, 60)) +
                        list(range(32, 35)) + list(range(0, 7)) +
                        list(range(16, 23)) + list(range(41, 47)) +
                        list(range(10, 16)) + list(range(26, 32)))
+WRIST_STATE_SLOTS = np.concatenate((STATE_SLOTS, np.setdiff1d(np.arange(65), STATE_SLOTS)))
+
+
+def normalized_state(raw, offset, scale, hand_ee_pose_input=False):
+    values = ((raw - offset) / scale).astype(np.float32)
+    if hand_ee_pose_input:
+        from .g1_wrist_fk import compute_wrist_fk18_np
+        values = np.concatenate((values, compute_wrist_fk18_np(raw[..., :35])), axis=-1)
+    return values
+
+
 def cameras_for_head(head_camera):
     recolor_surfaces(head_camera)
     return ((head_camera, CAMERAS[0][1]), *CAMERAS[1:])
@@ -40,11 +51,13 @@ def pad_resize(image: Image.Image, size=(448, 320)) -> Image.Image:
 
 def pack_state(state47):
     state47 = np.asarray(state47, dtype=np.float32)
-    assert state47.shape == (47,) and np.isfinite(state47).all()
-    state = np.zeros(60, dtype=np.float32)
-    mask = np.zeros(60, dtype=bool)
-    state[STATE_SLOTS] = state47
-    mask[STATE_SLOTS] = True
+    assert state47.shape in ((47,), (65,)) and np.isfinite(state47).all()
+    slots = STATE_SLOTS if state47.shape == (47,) else WRIST_STATE_SLOTS
+    width = 60 if state47.shape == (47,) else 65
+    state = np.zeros(width, dtype=np.float32)
+    mask = np.zeros(width, dtype=bool)
+    state[slots] = state47
+    mask[slots] = True
     return state, mask
 
 
@@ -169,7 +182,9 @@ class FullPipelineDataset(Dataset):
     def __init__(self, manifest_path, statistics_path, history_frames=0, *,
                  background_recolor=False, prompt_mode=None,
                  background_recolor_probability=DEFAULT_BACKGROUND_RECOLOR_PROBABILITY,
-                 head_camera="front_head", recolor_palettes=None, table_appearance=None):
+                 head_camera="front_head", recolor_palettes=None, table_appearance=None,
+                 hand_ee_pose_input=False):
+        self.hand_ee_pose_input = bool(hand_ee_pose_input)
         manifest = json.loads(Path(manifest_path).read_text())
         self.episodes = manifest["episodes"]
         self.head_camera = head_camera
@@ -226,9 +241,10 @@ class FullPipelineDataset(Dataset):
             indices = center + np.arange(1, 51)
             action = np.concatenate((z["arm_actions"][indices], z["hand_actions"][indices]), axis=-1)
         if parquet and not state_valid[row, -1]:
-            state, state_mask = np.zeros(60, np.float32), np.zeros(60, bool)
+            width = 65 if self.hand_ee_pose_input else 60
+            state, state_mask = np.zeros(width, np.float32), np.zeros(width, bool)
         else:
-            state, state_mask = pack_state((raw_state - self.so) / self.ss)
+            state, state_mask = pack_state(normalized_state(raw_state, self.so, self.ss, self.hand_ee_pose_input))
         action = ((action - self.ao) / self.asc).astype(np.float32)
         assert action.shape == (50, 114) and np.isfinite(action).all()
         images = [read_frame(entry["videos"][key], row) for key, _ in self.cameras]
@@ -256,7 +272,8 @@ class FullPipelineDataset(Dataset):
                 rows, valid = history_rows(row)
                 history_centers = z['centers'][rows]
                 raw = np.concatenate((z['arm_state'][history_centers], z['hand_state'][history_centers]), axis=-1)
-            example['state_history'], example['state_history_mask'] = pack_history(raw, valid, self.so, self.ss)
+            example['state_history'], example['state_history_mask'] = pack_history(
+                raw, valid, self.so, self.ss, self.hand_ee_pose_input)
             draw = 0.0 if self.prompt_mode == 'full_only' else np.random.random()
             if draw < .5:
                 source, prompt = 'full', self.prompt
@@ -376,6 +393,7 @@ def build_full_pipeline_dataloader(cfg):
         recolor_palettes=resolve_training_palettes(data) if probability > 0 else None,
         prompt_mode=data.get("prompt_mode"),
         table_appearance=table_appearance,
+        hand_ee_pose_input=data.get("hand_ee_pose_input", False),
     )
     sampler = None
     if data.get("epoch_sampling") is not None:
