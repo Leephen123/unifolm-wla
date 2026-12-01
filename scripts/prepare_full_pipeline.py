@@ -11,7 +11,7 @@ from tempfile import NamedTemporaryFile
 
 REPO = Path(__file__).resolve().parents[1]
 ACTION_STEPS = 50
-PREPARED_FILES = ("manifest.json", "dataset_statistics.json", "data-acceptance.json")
+PREPARED_FILES = ("manifest.json", "dataset_statistics.json", "data-acceptance.json", "dataset_statistics_raw.json")
 
 
 def read_json(path):
@@ -194,13 +194,21 @@ def prepare(selection, selection_path, head_camera="front_head"):
 
     state_lo = np.min([group["state_q"][0] for group in groups], axis=0)
     state_hi = np.max([group["state_q"][1] for group in groups], axis=0)
-    state_offset, state_scale = (state_lo + state_hi) / 2, (state_hi - state_lo) / 2
-    state_offset[29:35], state_scale[29:35] = 0, 1  # Preserve the IMU rotation representation.
     means = np.stack([group["mean"] for group in groups])
     body_offset = means.mean(0)
-    body_variance = np.mean([group["variance"] for group in groups], 0) + (means ** 2).mean(0) - body_offset ** 2
+    body_second_moment = np.mean([group["variance"] for group in groups], 0) + (means ** 2).mean(0)
     hand_lo = np.min([group["hand_q"][0] for group in groups], axis=0)
     hand_hi = np.max([group["hand_q"][1] for group in groups], axis=0)
+    # Keep the mergeable statistics before overriding IMU scales or replacing tiny scales.
+    raw_statistics = {
+        "dataset_count": len(groups),
+        "state": {"lo": state_lo.tolist(), "hi": state_hi.tolist()},
+        "body_action": {"mean": body_offset.tolist(), "second_moment": body_second_moment.tolist()},
+        "hand_action": {"lo": hand_lo.tolist(), "hi": hand_hi.tolist()},
+    }
+    state_offset, state_scale = (state_lo + state_hi) / 2, (state_hi - state_lo) / 2
+    state_offset[29:35], state_scale[29:35] = 0, 1  # Preserve the IMU rotation representation.
+    body_variance = body_second_moment - body_offset ** 2
     action_offset = np.concatenate((body_offset, (hand_lo + hand_hi) / 2))
     action_scale = np.concatenate((np.sqrt(np.maximum(body_variance, 0)), (hand_hi - hand_lo) / 2))
     state_scale[state_scale < 1e-6] = 1
@@ -246,7 +254,7 @@ def prepare(selection, selection_path, head_camera="front_head"):
         "action_shape": [ACTION_STEPS, 114],
         "parquet_comparison": "all validity rows; first/middle/last state and valid action per episode",
     }
-    return manifest, statistics, acceptance
+    return manifest, statistics, acceptance, raw_statistics
 
 
 def main():
@@ -303,11 +311,11 @@ def main():
             if value is not None:
                 sam_command.extend((flag, str(value.expanduser().resolve(strict=True) if isinstance(value, Path) else value)))
 
-    manifest, statistics, acceptance = prepare(selection, selection_path, head_camera=args.head_camera)
+    prepared = prepare(selection, selection_path, head_camera=args.head_camera)
     output.mkdir(parents=True, exist_ok=False)
     if not args.selection:
         write_json(selection_path, selection)
-    for name, value in zip(PREPARED_FILES, (manifest, statistics, acceptance), strict=True):
+    for name, value in zip(PREPARED_FILES, prepared, strict=True):
         write_json(output / name, value)
     print(f"Prepared training data: {output}", flush=True)
     if args.sam_repo:
