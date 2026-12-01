@@ -23,6 +23,9 @@ def load_base(model, path):
     assert set(weights) == set(target), {"missing": sorted(set(target) - set(weights)),
                                        "unexpected": sorted(set(weights) - set(target))}
     mismatches = {k for k in weights if weights[k].shape != target[k].shape}
+    if not mismatches:
+        model.load_state_dict(weights, strict=True)
+        return {"loaded_tensors": len(weights), "reinitialized": {}}
     assert mismatches == REINITIALIZED, mismatches
     report = {k: {"pretrained": list(weights[k].shape), "new": list(target[k].shape)}
               for k in sorted(REINITIALIZED)}
