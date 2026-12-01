@@ -403,10 +403,63 @@ def test_delta_yaw_v2_wr1_two_stage_end_to_end(tmp_path: Path):
     clear_mpds_caches()
 
 
+def test_lerobot_manifest_rejected_on_main(tmp_dir: Path):
+    """Verify branch 'main' strictly rejects LeRobot manifests and non-MPDS dataset_py."""
+    import json
+    from unifolm_wla.dataloader.full_pipeline import build_full_pipeline_dataloader
+
+    lerobot_dir = tmp_dir / "fake_lerobot"
+    lerobot_dir.mkdir(parents=True, exist_ok=True)
+    manifest_p = lerobot_dir / "manifest.json"
+    stats_p = lerobot_dir / "dataset_statistics.json"
+    manifest_p.write_text(json.dumps({
+        "prompt": "Fold the clothes",
+        "head_camera": "front_head",
+        "episodes": [{
+            "dataset": "fake_lerobot",
+            "episode_index": 0,
+            "valid_rows": [0, 1],
+            "videos": {"front_head": "/tmp/fake.mp4"},
+            "state_valid_parquet": "/tmp/fake.parquet",
+        }],
+    }), encoding="utf-8")
+    stats_p.write_text(json.dumps({
+        "full_pipeline": {
+            "state": {"offset": [0.0] * 47, "scale": [1.0] * 47},
+            "action": {"offset": [0.0] * 114, "scale": [1.0] * 114},
+        }
+    }), encoding="utf-8")
+
+    # 1. FullPipelineDataset must reject non-MPDS manifest
+    try:
+        FullPipelineDataset(manifest_p, stats_p, history_frames=50)
+        raise AssertionError("Expected ValueError for LeRobot manifest")
+    except ValueError as exc:
+        assert "MPDS" in str(exc)
+
+    # 2. build_dataloader must reject full_pipeline / single_source_datasets / multi_source_datasets
+    cfg = _make_cfg(manifest_p, stats_p, num_workers=0)
+    for bad_py in ("full_pipeline", "single_source_datasets", "multi_source_datasets"):
+        try:
+            build_dataloader(cfg, dataset_py=bad_py)
+            raise AssertionError(f"Expected ValueError for dataset_py={bad_py}")
+        except ValueError as exc:
+            assert "MPDS" in str(exc)
+
+    # 3. build_full_pipeline_dataloader must reject dataset_py="full_pipeline" in cfg
+    cfg.datasets.vla_data.dataset_py = "full_pipeline"
+    try:
+        build_full_pipeline_dataloader(cfg)
+        raise AssertionError("Expected ValueError for cfg dataset_py='full_pipeline'")
+    except ValueError as exc:
+        assert "MPDS" in str(exc)
+
+
 if __name__ == "__main__":
     import tempfile
     with tempfile.TemporaryDirectory() as td:
         test_custom_feature_map_resolution()
         test_packed_and_single_frame_end_to_end(Path(td))
         test_delta_yaw_v2_wr1_two_stage_end_to_end(Path(td))
+        test_lerobot_manifest_rejected_on_main(Path(td))
     print("ALL_MPDS_UNIT_TESTS_PASSED")

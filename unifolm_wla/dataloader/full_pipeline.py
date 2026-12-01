@@ -1,17 +1,22 @@
-"""Our current-state47 / incoming-root-delta action114 data contract."""
+"""MPDS-only current-state47 / incoming-root-delta action114 training data contract.
+
+Note: Small video/state helpers (`CAMERAS`, `STATE_SLOTS`, `cameras_for_head`, `pad_resize`,
+`pack_state`, `video_reader`, `read_frame`) are retained for open-loop evaluation and
+state-history packing. Training data loading on branch 'main' strictly accepts MPDS manifests;
+use branch 'wla' for LeRobot training datasets.
+"""
 
 import json
 from collections import OrderedDict
-from functools import lru_cache
 from fractions import Fraction
 from math import gcd
 from pathlib import Path
 
 import numpy as np
-import torch
 from PIL import Image, ImageOps
 from torch.utils.data import DataLoader, Dataset
 
+from .mpds_backend import read_mpds_sample
 from .recolor_config import palette_colors, recolor_surfaces, resolve_palettes, resolve_training_palettes
 
 CAMERAS = (("front_head", "head_left"), ("left_hand", "cam_wrist_left"),
@@ -50,144 +55,7 @@ def pack_state(state47):
     return state, mask
 
 
-@lru_cache(maxsize=8)
-def load_body(path):
-    with np.load(path, allow_pickle=False) as z:
-        return {k: z[k] for k in ("arm_state", "hand_state", "arm_actions", "hand_actions", "centers")}
-
-
-# In both layouts the last slot is current. Select -5.0 s through -0.1 s.
-PARQUET_HISTORY_SLOTS = {
-    100: slice(-51, -1),
-    200: slice(-101, -1, 2),
-}
-
-
-_parquet_files = OrderedDict()
-
-
-def _parquet_file(path):
-    import pyarrow.parquet as pq
-
-    cached = _parquet_files.get(path)
-    if cached is not None:
-        _parquet_files.move_to_end(path)
-        return cached
-    if len(_parquet_files) == 32:
-        _parquet_files.popitem(last=False)
-    pf = pq.ParquetFile(path)
-    meta = pf.metadata
-    rg_ends = np.cumsum([meta.row_group(i).num_rows for i in range(meta.num_row_groups)])
-    entry = (pf, rg_ends)
-    _parquet_files[path] = entry
-    return entry
-
-
-def read_state_valid_row(path, row):
-    """Read and validate a single row from a state-valid Parquet file via its row group."""
-    import pyarrow as pa
-
-    pf, rg_ends = _parquet_file(path)
-    if len(rg_ends) == 0 or row < 0 or row >= int(rg_ends[-1]):
-        raise ValueError(f"Row {row} out of range for state-valid episode: {path}")
-    rg_idx = int(np.searchsorted(rg_ends, row, side="right"))
-    rg_start = 0 if rg_idx == 0 else int(rg_ends[rg_idx - 1])
-    local = row - rg_start
-    columns = ["arm_state", "hand_state", "arm_actions", "hand_actions", "state_valid", "action_valid"]
-    table = pf.read_row_group(rg_idx, columns=columns)
-    row_table = table.slice(local, 1)
-
-    av_col = row_table["action_valid"].combine_chunks()
-    if pa.types.is_boolean(av_col.type):
-        if av_col.null_count:
-            raise ValueError(f"Null in action_valid: {path}")
-        action_valid = bool(av_col[0].as_py())
-    else:
-        if av_col.null_count or av_col.values.null_count or len(av_col[0].values) != 1:
-            raise ValueError(f"Invalid action_valid in {path}")
-        action_valid = bool(av_col[0].values[0].as_py())
-
-    sv_scalar = row_table["state_valid"].combine_chunks()[0]
-    if not sv_scalar.is_valid or not hasattr(sv_scalar, "values"):
-        raise ValueError(f"Expected a per-state validity list in {path}")
-    sv_vals = sv_scalar.values
-    if sv_vals.null_count or not pa.types.is_boolean(sv_vals.type):
-        raise ValueError(f"Expected non-null boolean state_valid in {path}")
-    state_valid = sv_vals.to_numpy(zero_copy_only=False).astype(bool, copy=False)
-    state_steps = len(state_valid)
-    if state_steps not in PARQUET_HISTORY_SLOTS:
-        raise ValueError(f"Expected 100 or 200 state slots, got {state_steps}: {path}")
-
-    def extract(key, width):
-        col = row_table[key].combine_chunks()
-        scalar = col[0]
-        if not scalar.is_valid or not hasattr(scalar, "values"):
-            raise ValueError(f"Expected a list column {key} in {path}")
-        vals = scalar.values
-        if len(vals) != width or vals.null_count:
-            raise ValueError(f"Invalid width or null in {key}: {path}")
-        return vals.to_numpy(zero_copy_only=False).astype(np.float64, copy=False)
-
-    states = np.concatenate((
-        extract("arm_state", state_steps * 35).reshape(state_steps, 35),
-        extract("hand_state", state_steps * 12).reshape(state_steps, 12),
-    ), axis=-1)
-    actions = np.concatenate((
-        extract("arm_actions", 5100).reshape(50, 102),
-        extract("hand_actions", 600).reshape(50, 12),
-    ), axis=-1)
-    if not np.isfinite(states).all() or not np.isfinite(actions).all():
-        raise ValueError(f"Nonfinite state or action in {path}")
-    return states, actions, state_valid, action_valid
-
-
-@lru_cache(maxsize=2)
-def load_state_valid_episode(path):
-    import pyarrow as pa
-    import pyarrow.parquet as pq
-
-    columns = ("arm_state", "hand_state", "arm_actions", "hand_actions", "state_valid", "action_valid")
-    table = pq.read_table(path, columns=list(columns))
-    if not len(table):
-        raise ValueError(f"Empty state-valid episode: {path}")
-    first_mask = table["state_valid"][0]
-    if not first_mask.is_valid or not hasattr(first_mask, "values"):
-        raise ValueError(f"Expected a per-state validity list in {path}")
-    state_steps = len(first_mask.values)
-    if state_steps not in PARQUET_HISTORY_SLOTS:
-        raise ValueError(f"Expected 100 or 200 state slots, got {state_steps}: {path}")
-
-    def values(key, width, dtype):
-        column = table[key].combine_chunks()
-        if key == "action_valid" and pa.types.is_boolean(column.type):
-            if column.null_count:
-                raise ValueError(f"Null in {key}: {path}")
-            return column.to_numpy(zero_copy_only=False).reshape(len(table), 1)
-        if pa.types.is_fixed_size_list(column.type):
-            valid_width = column.type.list_size == width
-        elif pa.types.is_list(column.type) or pa.types.is_large_list(column.type):
-            valid_width = np.all(np.diff(column.offsets.to_numpy()) == width)
-        else:
-            raise ValueError(f"Expected a list column {key} in {path}")
-        if not valid_width or column.null_count or column.values.null_count:
-            raise ValueError(f"Invalid width or null in {key}: {path}")
-        if dtype is bool and not pa.types.is_boolean(column.type.value_type):
-            raise ValueError(f"Expected boolean {key} in {path}")
-        return column.flatten().to_numpy(zero_copy_only=False).astype(dtype, copy=False).reshape(len(table), width)
-
-    states = np.concatenate((
-        values("arm_state", state_steps * 35, np.float64).reshape(-1, state_steps, 35),
-        values("hand_state", state_steps * 12, np.float64).reshape(-1, state_steps, 12),
-    ), axis=-1)
-    actions = np.concatenate((
-        values("arm_actions", 5100, np.float64).reshape(-1, 50, 102),
-        values("hand_actions", 600, np.float64).reshape(-1, 50, 12),
-    ), axis=-1)
-    if not np.isfinite(states).all() or not np.isfinite(actions).all():
-        raise ValueError(f"Nonfinite state or action in {path}")
-    return states, actions, values("state_valid", state_steps, bool), values("action_valid", 1, bool)[:, 0]
-
-
+# Retained for open_loop_eval.py and training_validation.py (fixed open-loop validation videos).
 _video_readers = OrderedDict()
 
 
@@ -246,24 +114,35 @@ def resolve_training_data(data):
 
 
 class FullPipelineDataset(Dataset):
+    """MPDS-only training dataset for the current-state47 / action114 contract."""
+
     def __init__(self, manifest_path, statistics_path, history_frames=0, *,
                  background_recolor=False, prompt_mode=None,
                  background_recolor_probability=DEFAULT_BACKGROUND_RECOLOR_PROBABILITY,
                  head_camera="front_head", recolor_palettes=None, table_appearance=None,
                  mpds_feature_map=None):
         manifest = json.loads(Path(manifest_path).read_text())
+        if manifest.get("source_format") != "mpds":
+            raise ValueError(
+                "Branch 'main' only supports MPDS training manifests (source_format='mpds'); "
+                f"got source_format={manifest.get('source_format')!r} in {manifest_path}. "
+                "Switch to branch 'wla' for LeRobot datasets."
+            )
         self.episodes = manifest["episodes"]
+        if not self.episodes:
+            raise ValueError(f"Empty MPDS training manifest: {manifest_path}")
         self.head_camera = head_camera
         self.cameras = cameras_for_head(head_camera)
         self.mpds_feature_map = dict(mpds_feature_map) if mpds_feature_map is not None else None
         if manifest.get("head_camera", head_camera) != head_camera:
             raise ValueError(f"Training manifest does not match head camera {head_camera}.")
         for entry in self.episodes:
-            if "mpds_path" in entry:
-                continue
-            if head_camera not in entry["videos"]:
-                raise ValueError(f"Training manifest lacks {head_camera}: {entry['dataset']} episode "
-                                 f"{entry['episode_index']}.")
+            if not entry.get("mpds_path"):
+                raise ValueError(
+                    "Branch 'main' only supports MPDS training episodes with 'mpds_path'; "
+                    f"episode {entry.get('episode_index')} in {manifest_path} is missing 'mpds_path'. "
+                    "Switch to branch 'wla' for LeRobot datasets."
+                )
         probability = _recolor_probability(background_recolor_probability)
         self.background_recolor_probability = probability if background_recolor else 0.0
         self.prompt_mode = prompt_mode
@@ -297,48 +176,25 @@ class FullPipelineDataset(Dataset):
         start = 0 if episode_id == 0 else int(self.ends[episode_id - 1])
         entry = self.episodes[episode_id]
         row = entry["valid_rows"][index - start]
-        mpds_path = entry.get("mpds_path")
-        mpds_hist_raw = None
-        mpds_hist_valid = None
-        mpds_prompt = None
-        if mpds_path:
-            from .mpds_backend import read_mpds_sample
-            feature_map = entry.get("mpds_feature_map") or self.mpds_feature_map
-            (
-                images,
-                raw_state,
-                state_ok,
-                action,
-                mpds_hist_raw,
-                mpds_hist_valid,
-                mpds_prompt,
-            ) = read_mpds_sample(
-                mpds_path,
-                row,
-                head_camera=self.head_camera,
-                history_frames=self.history_frames,
-                feature_map=feature_map,
-                row_timestamps=entry.get("row_timestamps"),
-                layout=entry.get("mpds_layout"),
-                body_cache=entry.get("mpds_body_cache"),
-            )
-            parquet = None
-        else:
-            parquet = entry.get("state_valid_parquet")
-            if parquet:
-                row_states, action, row_state_valid, row_action_valid = read_state_valid_row(parquet, row)
-                if not row_action_valid:
-                    raise ValueError(f"Manifest selected invalid action row {row} in {parquet}")
-                raw_state = row_states[-1]
-                state_ok = bool(row_state_valid[-1])
-            else:
-                z = load_body(entry["body"])
-                center = int(z["centers"][row])
-                raw_state = np.concatenate((z["arm_state"][center], z["hand_state"][center]))
-                indices = center + np.arange(1, 51)
-                action = np.concatenate((z["arm_actions"][indices], z["hand_actions"][indices]), axis=-1)
-                state_ok = True
-            images = [read_frame(entry["videos"][key], row) for key, _ in self.cameras]
+        feature_map = entry.get("mpds_feature_map") or self.mpds_feature_map
+        (
+            images,
+            raw_state,
+            state_ok,
+            action,
+            mpds_hist_raw,
+            mpds_hist_valid,
+            mpds_prompt,
+        ) = read_mpds_sample(
+            entry["mpds_path"],
+            row,
+            head_camera=self.head_camera,
+            history_frames=self.history_frames,
+            feature_map=feature_map,
+            row_timestamps=entry.get("row_timestamps"),
+            layout=entry.get("mpds_layout"),
+            body_cache=entry.get("mpds_body_cache"),
+        )
         if not state_ok:
             state, state_mask = np.zeros(60, np.float32), np.zeros(60, bool)
         else:
@@ -356,39 +212,30 @@ class FullPipelineDataset(Dataset):
         images = [pad_resize(image) for image in images]
         default_prompt = mpds_prompt or self.prompt
         example = {"image": images, "image_roles": [role for _, role in self.cameras],
-                "lang": default_prompt, "state": state, "state_mask": state_mask,
-                "action": action, "action_mask": np.ones(114, dtype=bool),
-                "arm_type": "dual_with_legs", "robot_type": "unitree"}
+                   "lang": default_prompt, "state": state, "state_mask": state_mask,
+                   "action": action, "action_mask": np.ones(114, dtype=bool),
+                   "arm_type": "dual_with_legs", "robot_type": "unitree"}
         if self.table_appearance is not None:
             example["table_appearance"] = appearance
         if self.history_frames:
-            from .state_history import history_rows, pack_history
-            if mpds_path:
-                raw = mpds_hist_raw
-                valid = mpds_hist_valid
-            elif parquet:
-                history_slots = PARQUET_HISTORY_SLOTS[row_states.shape[0]]
-                raw = row_states[history_slots]
-                valid = row_state_valid[history_slots]
-            else:
-                rows, valid = history_rows(row)
-                history_centers = z['centers'][rows]
-                raw = np.concatenate((z['arm_state'][history_centers], z['hand_state'][history_centers]), axis=-1)
-            example['state_history'], example['state_history_mask'] = pack_history(raw, valid, self.so, self.ss)
-            draw = 0.0 if self.prompt_mode == 'full_only' else np.random.random()
+            from .state_history import pack_history
+            example["state_history"], example["state_history_mask"] = pack_history(
+                mpds_hist_raw, mpds_hist_valid, self.so, self.ss
+            )
+            draw = 0.0 if self.prompt_mode == "full_only" else np.random.random()
             if draw < .5:
-                source, prompt = 'full', default_prompt
+                source, prompt = "full", default_prompt
             elif draw < .75:
-                source, prompt = 'scene', entry['scene_prompt']
+                source, prompt = "scene", entry["scene_prompt"]
             else:
                 from bisect import bisect_right
-                captions = entry['captions']
-                k = bisect_right([c['start'] for c in captions], row) - 1
-                if k >= 0 and row < captions[k]['end']:
-                    source, prompt = 'caption', captions[k]['text']
+                captions = entry["captions"]
+                k = bisect_right([c["start"] for c in captions], row) - 1
+                if k >= 0 and row < captions[k]["end"]:
+                    source, prompt = "caption", captions[k]["text"]
                 else:
-                    source, prompt = 'caption_missing_scene', entry['scene_prompt']
-            example['lang'], example['prompt_source'] = prompt, source
+                    source, prompt = "caption_missing_scene", entry["scene_prompt"]
+            example["lang"], example["prompt_source"] = prompt, source
         return example
 
 
@@ -398,6 +245,12 @@ def collate_examples(batch):
 
 def build_full_pipeline_dataloader(cfg, collate_fn=None):
     data = cfg.datasets.vla_data
+    dataset_py = data.get("dataset_py", "mpds")
+    if dataset_py != "mpds":
+        raise ValueError(
+            f"Branch 'main' only supports MPDS training (dataset_py='mpds'); got dataset_py={dataset_py!r}. "
+            "Switch to branch 'wla' for LeRobot datasets."
+        )
     assert list(data.image_size_wh) == [448, 320]
     manifest, probability = resolve_training_data(data)
     table_appearance = None

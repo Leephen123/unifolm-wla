@@ -15,4 +15,4 @@ exec "${PYTHON_BIN:-python}" -m torch.distributed.run \
     --nnodes "$SLURM_NNODES" --nproc-per-node "${GPUS_PER_NODE:-8}" --node-rank "$SLURM_NODEID" \
     --master-addr "$MASTER_ADDR" --master-port "${MASTER_PORT:-29791}" \
     -m examples.unifolm_wla.train_full_pipeline \
-    --config "$repo/unifolm_wla/config/training/fold_shorts_base_background_recolor.yaml" "$@"
+    --config "$repo/unifolm_wla/config/training/fold_shorts_base_mpds.yaml" "$@"

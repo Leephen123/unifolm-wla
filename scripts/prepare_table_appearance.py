@@ -12,7 +12,6 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 from contextlib import closing
 from pathlib import Path
 
-import av
 import cv2
 import numpy as np
 import pyarrow.parquet as pq
@@ -112,46 +111,30 @@ class SurfaceTracking:
 
 
 def _iter_gray_frames(video_source, frames):
-    kind, path, feature_map = video_source
-    if kind == "mpds":
-        from mpds.dataset import MPDataset
-        from mpds.device import mp_use_device
-        from unifolm_wla.dataloader.mpds_backend import resolve_mpds_schema
-        with mp_use_device(num_threads=1):
-            with MPDataset.open(path) as ds:
-                schema = resolve_mpds_schema(
-                    ds.metadata,
-                    head_camera="front_head",
-                    feature_map=feature_map,
-                    require_state_action=False,
-                )
-                head_key = schema["front_head"]
-                count = 0
-                for row, (_ts, item) in enumerate(ds.select([head_key]).enumerate()):
-                    if row >= frames:
-                        raise ValueError(f"MPDS frame count exceeds mask count ({frames}): {path}.")
-                    rgb = np.asarray(item[head_key], dtype=np.uint8)
-                    size = (rgb.shape[1], rgb.shape[0])
-                    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
-                    yield row, size, gray
-                    count += 1
-                if count != frames:
-                    raise ValueError(f"Decoded {count} of {frames} MPDS frames: {path}.")
-        return
-    with av.open(path) as video:
-        stream, = video.streams.video
-        stream.codec_context.thread_count = 1
-        if stream.frames != frames or stream.average_rate != 20:
-            raise ValueError(f"Video and mask metadata do not agree: {path}.")
-        size = stream.width, stream.height
-        count = 0
-        for row, frame in enumerate(video.decode(stream)):
-            if row >= frames or frame.pts * frame.time_base != row / stream.average_rate:
-                raise ValueError(f"Video timestamp mismatch at {row}: {path}.")
-            yield row, size, frame.to_ndarray(format="gray")
-            count += 1
-        if count != frames:
-            raise ValueError(f"Decoded {count} of {frames} frames: {path}.")
+    path, feature_map = video_source
+    from mpds.dataset import MPDataset
+    from mpds.device import mp_use_device
+    from unifolm_wla.dataloader.mpds_backend import resolve_mpds_schema
+    with mp_use_device(num_threads=1):
+        with MPDataset.open(path) as ds:
+            schema = resolve_mpds_schema(
+                ds.metadata,
+                head_camera="front_head",
+                feature_map=feature_map,
+                require_state_action=False,
+            )
+            head_key = schema["front_head"]
+            count = 0
+            for row, (_ts, item) in enumerate(ds.select([head_key]).enumerate()):
+                if row >= frames:
+                    raise ValueError(f"MPDS frame count exceeds mask count ({frames}): {path}.")
+                rgb = np.asarray(item[head_key], dtype=np.uint8)
+                size = (rgb.shape[1], rgb.shape[0])
+                gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+                yield row, size, gray
+                count += 1
+            if count != frames:
+                raise ValueError(f"Decoded {count} of {frames} MPDS frames: {path}.")
 
 
 def _write_episode(db, episode, video_source, masks_path, stats, surface):
@@ -181,7 +164,7 @@ def _write_episode(db, episode, video_source, masks_path, stats, surface):
         projection = tracking.project(gray, selected, ~foreground)
         records.append((episode, row, packed, projection))
     if len(records) != frames:
-        raise ValueError(f"Decoded {len(records)} of {frames} frames: {video_source[1]}.")
+        raise ValueError(f"Decoded {len(records)} of {frames} frames: {video_source[0]}.")
     db.executemany("INSERT INTO frames VALUES (?, ?, ?, ?)", records)
     stats.update(tracking.stats)
     stats.update(episodes=1, frames=frames)
@@ -235,15 +218,22 @@ def main():
     root.mkdir(parents=True, exist_ok=True)
     manifest_bytes = args.manifest.read_bytes()
     manifest = json.loads(manifest_bytes)
+    if manifest.get("source_format") != "mpds":
+        raise ValueError(
+            "Branch 'main' only supports MPDS manifests (source_format='mpds'); "
+            "switch to branch 'wla' for LeRobot datasets."
+        )
     if manifest.get("background_mask_camera") != "front_head" or not manifest["episodes"]:
         raise ValueError("Expected a nonempty front_head manifest with attached masks.")
     digest = hashlib.sha256(manifest_bytes).hexdigest()
     groups = defaultdict(list)
     for entry in manifest["episodes"]:
-        if "mpds_path" in entry:
-            source = ("mpds", entry["mpds_path"], entry.get("mpds_feature_map"))
-        else:
-            source = ("video", entry["videos"]["front_head"], None)
+        if not entry.get("mpds_path"):
+            raise ValueError(
+                "Branch 'main' only supports MPDS episodes with 'mpds_path'; "
+                f"episode {entry.get('episode_index')} is missing 'mpds_path'."
+            )
+        source = (entry["mpds_path"], entry.get("mpds_feature_map"))
         groups[entry["dataset"]].append((entry["episode_index"], source,
                                          entry["background_masks_parquet"]))
     # Preserve signatures for pre-existing tabletop caches.
@@ -256,8 +246,15 @@ def main():
             dataset, counts = task.result()
             stats.update(counts)
             print(f"{i}/{len(groups)} {Path(dataset).name}: {dict(counts)}", flush=True)
-    if stats["episodes"] != len(manifest["episodes"]) or stats["frames"] != manifest["total_frames"]:
-        raise ValueError(f"Appearance cache counts do not match the training manifest: {stats}.")
+    expected_frames = (
+        sum(int(e.get("head_video_frames", len(e["valid_rows"]))) for e in manifest["episodes"])
+        if manifest.get("mpds_mode") == "delta_yaw_v2"
+        else manifest["total_frames"]
+    )
+    if stats["episodes"] != len(manifest["episodes"]) or stats["frames"] != expected_frames:
+        raise ValueError(
+            f"Appearance cache counts do not match the training manifest: {stats} (expected frames={expected_frames})."
+        )
     index = dict(version=CACHE_VERSION, manifest_sha256=digest, surface=args.surface, datasets=len(groups), **stats)
     if stats[f"empty_{args.surface}_mask"] == stats["frames"]:
         raise ValueError(f"No {args.surface} is available in the selected dataset.")
