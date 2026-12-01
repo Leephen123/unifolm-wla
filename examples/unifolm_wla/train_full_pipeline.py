@@ -256,6 +256,9 @@ def main():
         loader.set_epoch(epoch)
         current_loader = accelerator.skip_first_batches(loader, batches_in_epoch) if batches_in_epoch else loader
         last_end = time.perf_counter()
+        window_data_seconds = 0.0
+        window_model_seconds = 0.0
+        window_steps = 0
         for batch in current_loader:
             if validation:
                 log_validation(validation.poll())
@@ -264,55 +267,75 @@ def main():
             optimizer.zero_grad(set_to_none=True)
             with torch.profiler.record_function("training_forward"), accelerator.autocast():
                 loss = model(batch)["action_loss"]
-            assert torch.isfinite(loss), "nonfinite loss"
             with torch.profiler.record_function("backward_and_zero_optimizer"):
                 accelerator.backward(loss)
             grad_norm = model.get_global_grad_norm()
             optimizer.step()
             scheduler.step()
-            torch.cuda.synchronize()
             step += 1
             batches_in_epoch += 1
-            loss_mean = accelerator.reduce(loss.detach().float(), reduction="mean").item()
-            model_seconds = time.perf_counter() - started
-            local_timing = torch.tensor([data_seconds, model_seconds, data_seconds + model_seconds], device=accelerator.device)
-            all_timing = accelerator.gather(local_timing[None])
-            maximum_timing = all_timing.max(dim=0).values.cpu().tolist()
-            memory_stats = torch.cuda.memory_stats_as_nested_dict()
-            record = {"step": step, "time_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                      "loss": loss_mean, "grad_norm": float(grad_norm),
-                      "learning_rate": scheduler.get_last_lr()[0], "step_seconds": maximum_timing[2],
-                      "data_seconds": maximum_timing[0], "model_seconds": maximum_timing[1],
-                      "samples_per_second": args.batch_size * accelerator.num_processes / maximum_timing[2],
-                      "batch_per_device": args.batch_size, "world_size": accelerator.num_processes,
-                      "global_batch": args.batch_size * accelerator.num_processes,
-                      "peak_allocated_bytes": memory_stats["allocated_bytes"]["all"]["peak"],
-                      "peak_reserved_bytes": memory_stats["reserved_bytes"]["all"]["peak"]}
-            assert np.isfinite(record["grad_norm"]), record
             if cfg.datasets.vla_data.get('history_frames', 0):
                 names = ['full', 'scene', 'caption', 'caption_missing_scene']
                 for example in batch['examples']:
                     prompt_counts[names.index(example['prompt_source'])] += 1
-                if step == 1 or step % cfg.trainer.logging_frequency == 0:
-                    counts = accelerator.reduce(torch.tensor(prompt_counts, device=accelerator.device), reduction='sum').cpu().tolist()
-                    record.update({f'prompt/{name}_fraction':count/sum(counts) for name,count in zip(names,counts)})
             if table_appearance is not None:
                 for example in batch["examples"]:
                     appearance_counts[TABLE_APPEARANCES.index(example["table_appearance"])] += 1
-                if step == 1 or step % cfg.trainer.logging_frequency == 0:
-                    counts = accelerator.reduce(torch.tensor(appearance_counts, device=accelerator.device),
-                                                reduction="sum").cpu().tolist()
-                    record.update({
-                        f"table_appearance/{name}_fraction": count / sum(counts)
-                        for name, count in zip(TABLE_APPEARANCES, counts, strict=True)
-                    })
-            records.append(record)
-            if accelerator.is_main_process:
-                print(json.dumps(record), flush=True)
-                with (out / "metrics.jsonl").open("a") as f:
-                    f.write(json.dumps(record) + "\n")
-                if run and (step == 1 or step % cfg.trainer.logging_frequency == 0):
-                    run.log(record)
+            is_sync_step = (
+                bool(args.smoke_steps)
+                or step == 1
+                or step % cfg.trainer.logging_frequency == 0
+                or step == max_steps
+                or step % cfg.trainer.save_interval == 0
+            )
+            if is_sync_step:
+                torch.cuda.synchronize()
+            model_seconds = time.perf_counter() - started
+            window_data_seconds += data_seconds
+            window_model_seconds += model_seconds
+            window_steps += 1
+            if is_sync_step:
+                loss_val = loss.detach().float()
+                assert torch.isfinite(loss_val), "nonfinite loss"
+                loss_mean = accelerator.reduce(loss_val, reduction="mean").item()
+                avg_data = window_data_seconds / window_steps
+                avg_model = window_model_seconds / window_steps
+                local_timing = torch.tensor([avg_data, avg_model, avg_data + avg_model], device=accelerator.device)
+                all_timing = accelerator.gather(local_timing[None])
+                maximum_timing = all_timing.max(dim=0).values.cpu().tolist()
+                window_data_seconds = 0.0
+                window_model_seconds = 0.0
+                window_steps = 0
+                memory_stats = torch.cuda.memory_stats_as_nested_dict()
+                record = {"step": step, "time_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                          "loss": loss_mean, "grad_norm": float(grad_norm),
+                          "learning_rate": scheduler.get_last_lr()[0], "step_seconds": maximum_timing[2],
+                          "data_seconds": maximum_timing[0], "model_seconds": maximum_timing[1],
+                          "samples_per_second": args.batch_size * accelerator.num_processes / maximum_timing[2],
+                          "batch_per_device": args.batch_size, "world_size": accelerator.num_processes,
+                          "global_batch": args.batch_size * accelerator.num_processes,
+                          "peak_allocated_bytes": memory_stats["allocated_bytes"]["all"]["peak"],
+                          "peak_reserved_bytes": memory_stats["reserved_bytes"]["all"]["peak"]}
+                assert np.isfinite(record["grad_norm"]), record
+                if cfg.datasets.vla_data.get('history_frames', 0):
+                    if step == 1 or step % cfg.trainer.logging_frequency == 0:
+                        counts = accelerator.reduce(torch.tensor(prompt_counts, device=accelerator.device), reduction='sum').cpu().tolist()
+                        record.update({f'prompt/{name}_fraction':count/sum(counts) for name,count in zip(names,counts)})
+                if table_appearance is not None:
+                    if step == 1 or step % cfg.trainer.logging_frequency == 0:
+                        counts = accelerator.reduce(torch.tensor(appearance_counts, device=accelerator.device),
+                                                    reduction="sum").cpu().tolist()
+                        record.update({
+                            f"table_appearance/{name}_fraction": count / sum(counts)
+                            for name, count in zip(TABLE_APPEARANCES, counts, strict=True)
+                        })
+                records.append(record)
+                if accelerator.is_main_process:
+                    print(json.dumps(record), flush=True)
+                    with (out / "metrics.jsonl").open("a") as f:
+                        f.write(json.dumps(record) + "\n")
+                    if run and (step == 1 or step % cfg.trainer.logging_frequency == 0):
+                        run.log(record)
             if not args.smoke_steps and (step % cfg.trainer.save_interval == 0 or step == max_steps):
                 save_checkpoint(accelerator, model, out, step, epoch, batches_in_epoch)
             if validation and (step % cfg.validation.interval == 0 or step == max_steps):
