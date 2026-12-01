@@ -105,7 +105,7 @@ def main():
     assert cfg.trainer.gradient_accumulation_steps == 1
     assert cfg.trainer.train_robot_state_projector
     assert cfg.trainer.save_format == "safetensors"
-    assert 0 < cfg.trainer.max_train_steps <= 50000
+    assert 0 < cfg.trainer.max_train_steps <= 100000
     plugin = DeepSpeedPlugin(zero_stage=2, gradient_accumulation_steps=1,
                             gradient_clipping=cfg.trainer.gradient_clipping)
     accelerator = Accelerator(mixed_precision="bf16", gradient_accumulation_steps=1,
@@ -117,7 +117,11 @@ def main():
     out = Path(args.output)
     if accelerator.is_main_process:
         out.mkdir(parents=True, exist_ok=True)
-        OmegaConf.save(cfg, out / "config.yaml")
+        saved_config = OmegaConf.to_container(cfg, resolve=False)
+        palettes = saved_config["datasets"]["vla_data"].pop("background_recolor_resolved_palettes", None)
+        if palettes is not None:
+            (out / "background_recolor_resolved_palettes.json").write_text(json.dumps(palettes, indent=2))
+        OmegaConf.save(OmegaConf.create(saved_config), out / "config.yaml")
     accelerator.wait_for_everyone()
     model = build_framework(cfg)
     loaded = load_base(model, cfg.trainer.pretrained_checkpoint)
