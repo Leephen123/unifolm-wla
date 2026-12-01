@@ -13,10 +13,17 @@ class CPUInputsCollator:
             install_cycle_free_pytree()
             processor=AutoProcessor.from_pretrained(self.cfg.framework.qwenvl.base_vlm)
             processor.tokenizer.padding_side='right'
-            self.interface=SimpleNamespace(processor=processor,config=self.cfg,model=SimpleNamespace(device=torch.device('cpu')))
+            from omegaconf import OmegaConf
+            cfg_for_text = self.cfg
+            if self.cfg.datasets.vla_data.get("prompt_mode") == "full_only" and self.cfg.datasets.vla_data.get("text_max_length", 0):
+                cfg_for_text = OmegaConf.create(OmegaConf.to_container(self.cfg, resolve=False))
+                cfg_for_text.datasets.vla_data.text_max_length = 0
+            self.interface=SimpleNamespace(processor=processor,config=cfg_for_text,model=SimpleNamespace(device=torch.device('cpu')))
         inputs=_QWen3_VL_Interface.build_qwenvl_inputs(self.interface,
             images=[e['image'] for e in examples],instructions=[e['lang'] for e in examples],
             image_roles=[e['image_roles'] for e in examples],arm_types=[e['arm_type'] for e in examples])
+        if bool(inputs['attention_mask'].all()):
+            inputs.pop('attention_mask')
         return {'examples':examples,'prepared_inputs':dict(inputs)}
 
 def use_worker_inputs(model):
@@ -29,7 +36,8 @@ def use_worker_inputs(model):
         inputs=batch['prepared_inputs']
         size=len(batch['examples'])
         assert inputs['input_ids'].shape[0] == size
-        assert inputs['attention_mask'].shape == inputs['input_ids'].shape
+        if inputs.get('attention_mask') is not None:
+            assert inputs['attention_mask'].shape == inputs['input_ids'].shape
         grid=inputs['image_grid_thw']
         assert grid.shape==(size*3,3) and bool((grid==grid.new_tensor([1,20,28])).all())
         assert 'assistant_mask' not in inputs

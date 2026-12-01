@@ -60,7 +60,8 @@ def apply_candidate(model,variant):
         batch=builder(*a,**kw)
         size = batch['input_ids'].shape[0]
         assert batch['input_ids'].ndim == 2
-        assert batch['attention_mask'].shape == batch['input_ids'].shape
+        if batch.get('attention_mask') is not None:
+            assert batch['attention_mask'].shape == batch['input_ids'].shape
         grid=batch['image_grid_thw']
         assert grid.shape==(size*3,3) and bool((grid==grid.new_tensor([1,20,28])).all())
         assert 'assistant_mask' not in batch
