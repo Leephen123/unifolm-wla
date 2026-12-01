@@ -6,7 +6,9 @@ import torch.distributed as dist
 
 def build_dataloader(cfg, dataset_py="single_source_datasets"):
     """Single entry point for building the VLA training dataloader."""
-    if dataset_py in ("full_pipeline", "mpds"):
+    if dataset_py == "mpds":
+        raise ValueError("Branch 'wla' only supports LeRobot datasets; use branch 'main' for MPDS.")
+    if dataset_py == "full_pipeline":
         from .full_pipeline import build_full_pipeline_dataloader
         return build_full_pipeline_dataloader(cfg)
     from accelerate.logging import get_logger
@@ -16,7 +18,7 @@ def build_dataloader(cfg, dataset_py="single_source_datasets"):
     if dataset_py not in ("multi_source_datasets", "single_source_datasets"):
         raise ValueError(
             f"Unsupported dataset_py={dataset_py!r}; expected "
-            "'full_pipeline', 'mpds', 'single_source_datasets', or 'multi_source_datasets'."
+            "'single_source_datasets' or 'multi_source_datasets'."
         )
 
     msd_cfg = cfg.datasets.vla_data
