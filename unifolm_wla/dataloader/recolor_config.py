@@ -29,6 +29,8 @@ DEFAULT_TABLE_PALETTES = (
     "terracotta_table_golden_ivory_tile_floor",
     "olive_green_table_pale_limestone_floor",
     "dusty_blue_table_honey_oak_floor",
+    "pure_white_matte_table_beige_tile_floor",
+    "pure_white_bright_table_sandstone_floor",
 )
 RGB_KEYS = ("dark_rgb", "light_rgb")
 
