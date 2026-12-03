@@ -11,10 +11,19 @@ from PIL import Image
 
 from .background_recolor import LUMINANCE, _feather_weights
 from .recolor_config import (
-    _validate_color, palette_colors, resolve_floor_textures, resolve_table_textures, resolve_training_palettes,
+    _named_config, _validate_color, palette_colors, resolve_floor_textures, resolve_table_textures, resolve_training_palettes,
 )
 
-TABLE_APPEARANCES = ("original", "color", "texture", "empty_table_mask", "floor_texture", "table_floor_texture", "table_color_floor_texture")
+TABLE_APPEARANCES = (
+    "original",
+    "color",
+    "texture",
+    "empty_table_mask",
+    "floor_texture",
+    "table_floor_texture",
+    "table_color_floor_texture",
+    "target_white_default_floor",
+)
 CACHE_VERSION = 1
 
 
@@ -179,6 +188,9 @@ class TableAppearance:
         self.floor_colors = ()
         self.textures = ()
         self.floor_textures = ()
+        self.include_original_in_random = False
+        self.target_table_default_floor_probability = 0.0
+        self.target_table_colors = ()
 
         if self.unified_probability is not None:
             if not (0 < self.unified_probability <= 1):
@@ -204,6 +216,34 @@ class TableAppearance:
             if not config.get("floor_cache_dir"):
                 raise ValueError("Unified mode requires table_appearance.floor_cache_dir.")
             self.floor_cache = _surface_cache(config.floor_cache_dir, manifest_hash, "floor")
+
+            self.include_original_in_random = bool(config.get("include_original_in_random", False))
+            self.target_table_default_floor_probability = float(
+                config.get("target_table_default_floor_probability", 0.0)
+            )
+            if not (0.0 <= self.target_table_default_floor_probability <= self.unified_probability):
+                raise ValueError(
+                    "target_table_default_floor_probability must be in [0, unified_probability]."
+                )
+            self.target_table_colors = ()
+            if self.target_table_default_floor_probability > 0:
+                target_names = config.get("target_table_colors") or ()
+                if not target_names:
+                    raise ValueError(
+                        "target_table_colors must be nonempty when target_table_default_floor_probability > 0."
+                    )
+                extra_map = {
+                    name: _validate_color(color, f"table_appearance.extra_colors.{name}")
+                    for name, color in config.get("extra_colors", {}).items()
+                }
+                resolved_targets = []
+                for tname in target_names:
+                    if tname in extra_map:
+                        c = extra_map[tname]
+                    else:
+                        c = _validate_color(_named_config("table", tname), f"table.{tname}")
+                    resolved_targets.append((tuple(c["dark_rgb"]), tuple(c["light_rgb"])))
+                self.target_table_colors = tuple(resolved_targets)
         else:
             self.color_probability = float(config.color_probability)
             self.texture_probability = float(config.texture_probability)
@@ -265,6 +305,55 @@ class TableAppearance:
 
         table = _surface_frame(self.cache, entry, row, image.size, "table")
         if self.unified_probability is not None:
+            if self.target_table_default_floor_probability > 0 and draw < self.target_table_default_floor_probability:
+                if not self._valid_table(table):
+                    return image, "empty_table_mask"
+                output = np.array(image.convert("RGB"))
+                table_palette = self.target_table_colors[int(np.random.randint(len(self.target_table_colors)))]
+                _composite(output, table[0], palette=table_palette)
+                return Image.fromarray(output), "target_white_default_floor"
+
+            n_floor_colors = len(self.floor_colors)
+            n_floor_textures = len(self.floor_textures)
+            if self.include_original_in_random:
+                t_choice = int(np.random.randint(1 + len(self.colors)))
+                f_choice = int(np.random.randint(1 + n_floor_colors + n_floor_textures))
+                if t_choice == 0 and f_choice == 0:
+                    return image, "original"
+                if t_choice > 0 and not self._valid_table(table):
+                    return image, "empty_table_mask"
+                output = np.array(image.convert("RGB"))
+                table_changed = False
+                if t_choice > 0:
+                    _composite(output, table[0], palette=self.colors[t_choice - 1])
+                    table_changed = True
+                floor_mode = None
+                if f_choice > 0:
+                    floor = _surface_frame(self.floor_cache, entry, row, image.size, "floor")
+                    if floor is not None:
+                        f_idx = f_choice - 1
+                        if f_idx < n_floor_colors:
+                            _composite(output, floor[0], palette=self.floor_colors[f_idx])
+                            floor_mode = "color"
+                        else:
+                            asset = self.floor_textures[f_idx - n_floor_colors]
+                            placement = self._random_pose() if self.random_placement else self._placement(entry, "floor")[1]
+                            mask, projection = floor
+                            matrix = np.frombuffer(projection, dtype="<f4").reshape(3, 3)
+                            if self.floor_texture_prefilter:
+                                texture = _filtered_floor_texture(asset, matrix, image.size, placement, mask)
+                            else:
+                                texture = _repeating_texture(_texture(asset), matrix, image.size, placement)
+                            _composite(output, mask, texture=texture)
+                            floor_mode = "texture"
+                if not table_changed and floor_mode is None:
+                    return image, "original"
+                if table_changed and floor_mode == "texture":
+                    return Image.fromarray(output), "table_color_floor_texture"
+                if floor_mode == "texture":
+                    return Image.fromarray(output), "floor_texture"
+                return Image.fromarray(output), "color"
+
             if not self._valid_table(table):
                 return image, "empty_table_mask"
             output = np.array(image.convert("RGB"))
@@ -275,8 +364,6 @@ class TableAppearance:
             if floor is None:
                 return Image.fromarray(output), "color"
 
-            n_floor_colors = len(self.floor_colors)
-            n_floor_textures = len(self.floor_textures)
             choice = int(np.random.randint(n_floor_colors + n_floor_textures))
             if choice < n_floor_colors:
                 _composite(output, floor[0], palette=self.floor_colors[choice])
