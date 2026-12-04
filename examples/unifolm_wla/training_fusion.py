@@ -8,6 +8,10 @@ from transformers.models.qwen3_vl import modeling_qwen3_vl as qwen
 from unifolm_wla.model.modules.action_model.DiT_modules import mmdit
 
 
+from unifolm_wla.image_history import image_history_offsets
+from unifolm_wla.model.modules.vlm.history_attention import fixed_image_attention
+
+
 _CAUSAL_CACHE = {}
 
 
@@ -38,10 +42,10 @@ def text_attention(self, hidden_states, position_embeddings, attention_mask, pas
             deterministic=DETERMINISTIC,
         )
     else:
-        assert attention_mask.ndim == 2
-        length = hidden_states.shape[1]
-        causal = _get_causal_mask(length, q.device)
-        mask = causal[None, None] & attention_mask[:, None, None, :].bool()
+        mask = attention_mask
+        if mask.ndim == 2:
+            causal = _get_causal_mask(hidden_states.shape[1], q.device)
+            mask = causal[None, None] & mask[:, None, None, :].bool()
         y = F.scaled_dot_product_attention(
             q,
             k,
@@ -97,6 +101,7 @@ def apply_candidate(model, variant):
         setattr(obj, key, value)
 
     builder = model.qwen_vl_interface.build_qwenvl_inputs
+    expected_num_images = 3 + len(image_history_offsets(model.config.datasets.vla_data))
 
     def checked_inputs(*a, **kw):
         batch = builder(*a, **kw)
@@ -105,17 +110,18 @@ def apply_candidate(model, variant):
         if batch.get("attention_mask") is not None:
             assert batch["attention_mask"].shape == batch["input_ids"].shape
         grid = batch["image_grid_thw"]
-        assert grid.shape == (size * 3, 3) and bool((grid == grid.new_tensor([1, 20, 28])).all())
+        assert grid.shape == (size * expected_num_images, 3) and bool((grid == grid.new_tensor([1, 20, 28])).all())
         assert "assistant_mask" not in batch
         return batch
 
     patch(model.qwen_vl_interface, "build_qwenvl_inputs", checked_inputs)
     patch(mmdit, "dispatch_attention_fn", dense_action_attention)
     for m in model.modules():
-        if type(m).__name__ == "Qwen3VLTextAttention":
+        if type(m).__name__ == "Qwen3VLTextAttention" and expected_num_images == 3:
             patch(m, "forward", types.MethodType(text_attention, m))
         if type(m).__name__ == "Qwen3VLVisionAttention":
-            patch(m, "forward", types.MethodType(vision_attention, m))
+            kernel = fixed_image_attention if expected_num_images > 3 else vision_attention
+            patch(m, "forward", types.MethodType(kernel, m))
     if variant == "blocks":
         from transformers.utils.output_capturing import maybe_install_capturing_hooks
 

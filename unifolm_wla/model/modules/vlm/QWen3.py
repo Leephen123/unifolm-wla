@@ -1,3 +1,4 @@
+from types import MethodType
 from typing import Optional
 
 import os
@@ -10,6 +11,11 @@ from unifolm_wla.model.modules.projector.robot_state import (
 )
 from transformers import AutoConfig, AutoProcessor, Qwen3VLForConditionalGeneration
 from transformers.modeling_outputs import CausalLMOutputWithPast
+
+from unifolm_wla.image_history import CURRENT_IMAGE_ROLES, USER_PREFIX_LENGTH, image_history_offsets
+from unifolm_wla.model.modules.vlm.history_attention import (
+    fixed_image_attention, history_text_layer_forward, history_vision_forward, image_history_attention_mask,
+)
 
 logger = initialize_overwatch(__name__)
 
@@ -29,6 +35,45 @@ CONTROL_MODE_WITH_LOW = "Control Mode: Arms: MOCAP, LOW BODY: MOCAP"
 
 
 import torch.nn as nn
+
+
+
+def pack_image_history_prompt(processor, instructions, arm_types, history_count):
+    """Pack fixed image slots directly so the first head label has the same leading newline."""
+    tokenizer = processor.tokenizer
+    image_token = processor.image_token
+    pad_tokens = image_token * 140
+    vision = "<|vision_start|>" + pad_tokens + "<|vision_end|>"
+    head = "\nhead_left: " + vision
+    prefix = "<|im_start|>user"
+    wrist_slots = "".join(f"\n{role}: {vision}" for role in CURRENT_IMAGE_ROLES[1:])
+    texts = [
+        prefix + head * (history_count + 1) + wrist_slots
+        + f"\nTask: {instruction}\nState: {ROBOT_STATE_IMPLICIT_STATS_TOKEN}{ROBOT_STATE_TOKEN}\n"
+        + (CONTROL_MODE_WITH_LOW if arm_type == "dual_with_legs" else CONTROL_MODE_ARMS_ONLY)
+        + "<|im_end|>\n<|im_start|>assistant\n"
+        for instruction, arm_type in zip(instructions, arm_types, strict=True)
+    ]
+    encoded = tokenizer(texts, add_special_tokens=False, padding=True, return_tensors="pt")
+    input_ids = encoded["input_ids"]
+    slot = torch.tensor(tokenizer.encode(head, add_special_tokens=False))
+    user = tokenizer.encode(prefix, add_special_tokens=False)
+    slot_length = slot.numel()
+    stop = USER_PREFIX_LENGTH + (history_count + 1) * slot_length
+    image_tokens = input_ids == tokenizer.convert_tokens_to_ids(image_token)
+    if (len(user) != USER_PREFIX_LENGTH or not torch.all(input_ids[:, :USER_PREFIX_LENGTH] == torch.tensor(user))
+            or not torch.all(input_ids[:, USER_PREFIX_LENGTH:stop].reshape(len(texts), history_count + 1, slot_length) == slot)
+            or not torch.all(image_tokens.sum(dim=1) == 140 * (history_count + 3))
+            or not torch.all((input_ids == tokenizer.convert_tokens_to_ids(ROBOT_STATE_TOKEN)).sum(dim=1) == 1)):
+        raise ValueError("Image-history prompt tokens do not match the fixed camera and state layout.")
+    return {
+        "input_ids": input_ids,
+        "attention_mask": encoded["attention_mask"],
+        "mm_token_type_ids": image_tokens.to(torch.int32),
+        "image_grid_thw": torch.tensor([[1, 20, 28]]).repeat(len(texts) * (history_count + 3), 1),
+        "image_history_slot_length": slot_length,
+        "current_suffix_start": stop - slot_length,
+    }
 
 
 def _is_weightless_base_vlm(model_id: str) -> bool:
@@ -106,6 +151,15 @@ class _QWen3_VL_Interface(nn.Module):
         self.model = model
         self.processor = processor
         self.config = config
+        if len(image_history_offsets(config.datasets.vla_data)):
+            visual = self.model.model.visual
+            visual.packed_vision_forward = visual.forward
+            visual.forward = MethodType(history_vision_forward, visual)
+            for block in visual.blocks:
+                block.attn.fixed_image_history = True
+                block.attn.forward = MethodType(fixed_image_attention, block.attn)
+            for layer in self.model.model.language_model.layers:
+                layer.forward = MethodType(history_text_layer_forward, layer)
 
         # alin qwen3 with qwen2.5
         self.model.config.hidden_size = self.model.config.text_config.hidden_size
@@ -164,6 +218,7 @@ class _QWen3_VL_Interface(nn.Module):
     def forward(
         self,
         robot_states: Optional[torch.Tensor] = None,
+        image_history_attention_mask=None,
         **kwargs,
     ) -> CausalLMOutputWithPast:
         """
@@ -181,17 +236,26 @@ class _QWen3_VL_Interface(nn.Module):
         the image-pad embedding — raising "Image features and image tokens do not
         match". Keeping `input_ids` also lets M-RoPE be computed normally.
         """
+        backbone = self.model
+        if image_history_attention_mask is not None:
+            backbone = self.model.model
+            kwargs["position_ids"], _ = backbone.get_rope_index(
+                input_ids=kwargs["input_ids"], mm_token_type_ids=kwargs["mm_token_type_ids"],
+                image_grid_thw=kwargs["image_grid_thw"], attention_mask=kwargs.get("attention_mask"),
+            )
+            kwargs.update(attention_mask=image_history_attention_mask, use_cache=False, output_hidden_states=False)
+        bf16 = backbone.get_input_embeddings().weight.dtype == torch.bfloat16
         if robot_states is not None and getattr(self.model, "robot_state_projector", None) is not None:
             handle = self.model.get_input_embeddings().register_forward_hook(
                 self._make_robot_state_hook(robot_states)
             )
             try:
-                with torch.autocast("cuda", dtype=torch.bfloat16):
-                    return self.model(**kwargs)
+                with torch.autocast("cuda", dtype=torch.bfloat16, enabled=bf16):
+                    return backbone(**kwargs)
             finally:
                 handle.remove()
-        with torch.autocast("cuda", dtype=torch.bfloat16):
-            return self.model(**kwargs)
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=bf16):
+            return backbone(**kwargs)
 
     def _make_robot_state_hook(self, robot_states: torch.Tensor):
         """Forward hook that scatters the projected robot state onto the
@@ -243,7 +307,8 @@ class _QWen3_VL_Interface(nn.Module):
 
     def build_qwenvl_inputs(self, images, instructions, solutions=None,
                             image_roles=None, arm_types=None,
-                            add_generation_prompt=None, **kwargs):
+                            add_generation_prompt=None, image_history=None,
+                            image_history_valid=None, **kwargs):
         """
         Build model inputs from raw data (images + instructions + optional solutions).
         Follow Oficial Qwen3-VL Instruct format: https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct
@@ -268,6 +333,44 @@ class _QWen3_VL_Interface(nn.Module):
                 ``images``. Order MUST match the pixel order fed to the processor.
             arm_types: optional list (per sample) of arm_type strings.
         """
+
+
+        history_count = len(image_history_offsets(self.config.datasets.vla_data))
+        if history_count:
+            if (solutions is not None or add_generation_prompt is False or image_history is None
+                    or image_history_valid is None or image_roles is None or arm_types is None):
+                raise ValueError("Image history requires history frames/masks and the continuous-action camera prompt.")
+            if (len(images) != len(image_history) or len(images) != len(instructions)
+                    or len(image_roles) != len(images) or len(arm_types) != len(images)
+                    or any(len(current) != len(CURRENT_IMAGE_ROLES) for current in images)
+                    or any(tuple(roles) != CURRENT_IMAGE_ROLES for roles in image_roles)
+                    or any(len(frames) != history_count for frames in image_history)):
+                raise ValueError("Image history and current camera slots must match the configured layout.")
+            batch = pack_image_history_prompt(self.processor, instructions, arm_types, history_count)
+            all_images = [image for history, current in zip(image_history, images, strict=True)
+                          for image in (*history, *current)]
+            image_processor = self.processor.image_processor
+            pixels = image_processor(images=all_images, do_rescale=False, do_normalize=False, return_tensors="pt")
+            if not torch.equal(pixels["image_grid_thw"], batch["image_grid_thw"]):
+                raise ValueError("Image history requires 448x320 input frames.")
+            device = self.model.device
+            batch = {key: value.to(device) if isinstance(value, torch.Tensor) else value
+                     for key, value in batch.items()}
+            valid = torch.as_tensor(image_history_valid, dtype=torch.bool, device=device)
+            if valid.shape != (len(images), history_count):
+                raise ValueError("Unexpected image_history_valid shape.")
+            patches = pixels["pixel_values"].to(device=device, dtype=torch.float32).reshape(-1, 3, 512)
+            mean = patches.new_tensor(image_processor.image_mean)[None, :, None]
+            std = patches.new_tensor(image_processor.image_std)[None, :, None]
+            batch["pixel_values"] = ((patches * image_processor.rescale_factor - mean) / std).flatten(1)
+            batch["image_history_attention_mask"] = image_history_attention_mask(
+                batch["input_ids"].shape[1], batch["image_history_slot_length"], valid,
+                token_valid=batch["attention_mask"],
+            )
+            batch["image_history_count"] = history_count
+            if torch.all(batch["attention_mask"]):
+                batch["attention_mask"] = None
+            return batch
 
         # Create messages: one message per sample
         messages = []

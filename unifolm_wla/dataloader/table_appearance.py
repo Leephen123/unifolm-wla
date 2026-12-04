@@ -298,129 +298,110 @@ class TableAppearance:
             return False
         return True
 
-    def __call__(self, image, entry, row):
+    def _choose(self, entry, row, size):
         draw = np.random.random()
         if draw >= self.total_probability:
-            return image, "original"
+            return {}, {}, "original"
 
-        table = _surface_frame(self.cache, entry, row, image.size, "table")
+        frames = {"table": _surface_frame(self.cache, entry, row, size, "table")}
+        table_valid = self._valid_table(frames["table"])
         if self.unified_probability is not None:
-            if self.target_table_default_floor_probability > 0 and draw < self.target_table_default_floor_probability:
-                if not self._valid_table(table):
-                    return image, "empty_table_mask"
-                output = np.array(image.convert("RGB"))
-                table_palette = self.target_table_colors[int(np.random.randint(len(self.target_table_colors)))]
-                _composite(output, table[0], palette=table_palette)
-                return Image.fromarray(output), "target_white_default_floor"
+            if draw < self.target_table_default_floor_probability:
+                if not table_valid:
+                    return {}, frames, "empty_table_mask"
+                palette = self.target_table_colors[np.random.randint(len(self.target_table_colors))]
+                return {"table": (palette, None)}, frames, "target_white_default_floor"
 
-            n_floor_colors = len(self.floor_colors)
-            n_floor_textures = len(self.floor_textures)
+            n_colors = len(self.floor_colors)
+            n_floor = n_colors + len(self.floor_textures)
             if self.include_original_in_random:
-                t_choice = int(np.random.randint(1 + len(self.colors)))
-                f_choice = int(np.random.randint(1 + n_floor_colors + n_floor_textures))
-                if t_choice == 0 and f_choice == 0:
-                    return image, "original"
-                if t_choice > 0 and not self._valid_table(table):
-                    return image, "empty_table_mask"
-                output = np.array(image.convert("RGB"))
-                table_changed = False
-                if t_choice > 0:
-                    _composite(output, table[0], palette=self.colors[t_choice - 1])
-                    table_changed = True
-                floor_mode = None
-                if f_choice > 0:
-                    floor = _surface_frame(self.floor_cache, entry, row, image.size, "floor")
-                    if floor is not None:
-                        f_idx = f_choice - 1
-                        if f_idx < n_floor_colors:
-                            _composite(output, floor[0], palette=self.floor_colors[f_idx])
-                            floor_mode = "color"
-                        else:
-                            asset = self.floor_textures[f_idx - n_floor_colors]
-                            placement = self._random_pose() if self.random_placement else self._placement(entry, "floor")[1]
-                            mask, projection = floor
-                            matrix = np.frombuffer(projection, dtype="<f4").reshape(3, 3)
-                            if self.floor_texture_prefilter:
-                                texture = _filtered_floor_texture(asset, matrix, image.size, placement, mask)
-                            else:
-                                texture = _repeating_texture(_texture(asset), matrix, image.size, placement)
-                            _composite(output, mask, texture=texture)
-                            floor_mode = "texture"
-                if not table_changed and floor_mode is None:
-                    return image, "original"
-                if table_changed and floor_mode == "texture":
-                    return Image.fromarray(output), "table_color_floor_texture"
-                if floor_mode == "texture":
-                    return Image.fromarray(output), "floor_texture"
-                return Image.fromarray(output), "color"
-
-            if not self._valid_table(table):
-                return image, "empty_table_mask"
-            output = np.array(image.convert("RGB"))
-            table_palette = self.colors[int(np.random.randint(len(self.colors)))]
-            _composite(output, table[0], palette=table_palette)
-
-            floor = _surface_frame(self.floor_cache, entry, row, image.size, "floor")
-            if floor is None:
-                return Image.fromarray(output), "color"
-
-            choice = int(np.random.randint(n_floor_colors + n_floor_textures))
-            if choice < n_floor_colors:
-                _composite(output, floor[0], palette=self.floor_colors[choice])
-                return Image.fromarray(output), "color"
-
-            asset = self.floor_textures[choice - n_floor_colors]
-            if self.random_placement:
-                placement = self._random_pose()
+                table_choice = int(np.random.randint(1 + len(self.colors))) - 1
+                floor_choice = int(np.random.randint(1 + n_floor)) - 1
             else:
-                _, placement = self._placement(entry, "floor")
-            mask, projection = floor
-            matrix = np.frombuffer(projection, dtype="<f4").reshape(3, 3)
-            if self.floor_texture_prefilter:
-                texture = _filtered_floor_texture(asset, matrix, image.size, placement, mask)
-            else:
-                texture = _repeating_texture(_texture(asset), matrix, image.size, placement)
-            _composite(output, mask, texture=texture)
-            return Image.fromarray(output), "table_color_floor_texture"
+                if not table_valid:
+                    return {}, frames, "empty_table_mask"
+                table_choice = int(np.random.randint(len(self.colors)))
+                floor_choice = -1
+                frames["floor"] = _surface_frame(self.floor_cache, entry, row, size, "floor")
+                if frames["floor"] is not None:
+                    floor_choice = int(np.random.randint(n_floor))
+
+            if table_choice >= 0 and not table_valid:
+                return {}, frames, "empty_table_mask"
+            recipe = {}
+            if table_choice >= 0:
+                recipe["table"] = (self.colors[table_choice], None)
+            if floor_choice >= 0:
+                if "floor" not in frames:
+                    frames["floor"] = _surface_frame(self.floor_cache, entry, row, size, "floor")
+                if frames["floor"] is not None:
+                    if floor_choice < n_colors:
+                        recipe["floor"] = (self.floor_colors[floor_choice], None)
+                    else:
+                        asset = self.floor_textures[floor_choice - n_colors]
+                        pose = self._random_pose() if self.random_placement else self._placement(entry, "floor")[1]
+                        recipe["floor"] = (None, (asset, pose))
+                        label = "table_color_floor_texture" if "table" in recipe else "floor_texture"
+                        return recipe, frames, label
+            return recipe, frames, "color" if recipe else "original"
 
         if draw < self.color_probability:
-            if not self._valid_table(table):
-                return image, "empty_table_mask"
-            output = np.array(image.convert("RGB"))
-            _composite(output, table[0], palette=self.colors[np.random.randint(len(self.colors))])
-            return Image.fromarray(output), "color"
+            if not table_valid:
+                return {}, frames, "empty_table_mask"
+            palette = self.colors[np.random.randint(len(self.colors))]
+            return {"table": (palette, None)}, frames, "color"
 
-        floor = None
         if self.floor_cache is not None:
-            floor = _surface_frame(self.floor_cache, entry, row, image.size, "floor")
-        if not self._valid_table(table) and (self.min_table_area_fraction > 0 or floor is None):
-            return image, "empty_table_mask"
+            frames["floor"] = _surface_frame(self.floor_cache, entry, row, size, "floor")
+        if not table_valid and (self.min_table_area_fraction > 0 or frames.get("floor") is None):
+            return {}, frames, "empty_table_mask"
+        recipe = {}
+        if self.textures and table_valid:
+            recipe["table"] = (None, self._placement(entry, "table"))
+        if self.floor_textures and frames.get("floor") is not None:
+            recipe["floor"] = (None, self._placement(entry, "floor"))
+        if len(recipe) == 2:
+            label = "table_floor_texture"
+        elif "floor" in recipe:
+            label = "floor_texture"
+        else:
+            label = "texture" if recipe else "empty_table_mask"
+        return recipe, frames, label
+
+    def _render(self, image, entry, row, recipe, frames):
         output = np.array(image.convert("RGB"))
-        surfaces = []
-        if self.textures:
-            surfaces.append(("table", table if self._valid_table(table) else None))
-        if self.floor_textures:
-            surfaces.append(("floor", floor))
-        applied = set()
-        for surface, frame in surfaces:
+        for surface, (palette, texture_recipe) in recipe.items():
+            if surface in frames:
+                frame = frames[surface]
+            else:
+                cache = self.floor_cache if surface == "floor" else self.cache
+                frame = _surface_frame(cache, entry, row, image.size, surface)
             if frame is None:
                 continue
             mask, projection = frame
-            asset, placement = self._placement(entry, surface)
+            if texture_recipe is None:
+                _composite(output, mask, palette=palette)
+                continue
+            asset, placement = texture_recipe
             matrix = np.frombuffer(projection, dtype="<f4").reshape(3, 3)
             if surface == "floor" and self.floor_texture_prefilter:
                 texture = _filtered_floor_texture(asset, matrix, image.size, placement, mask)
             else:
                 texture = _repeating_texture(_texture(asset), matrix, image.size, placement)
             _composite(output, mask, texture=texture)
-            applied.add(surface)
+        return Image.fromarray(output)
 
-        if not applied:
-            return image, "empty_table_mask"
-        if applied == {"table", "floor"}:
-            appearance = "table_floor_texture"
-        elif applied == {"floor"}:
-            appearance = "floor_texture"
-        else:
-            appearance = "texture"
-        return Image.fromarray(output), appearance
+    def apply_sequence(self, images_with_rows, entry, anchor_row):
+        """Use one anchor appearance and each selected frame's mask and projection."""
+        anchor = next(image for row, image in images_with_rows if row == anchor_row)
+        recipe, anchor_frames, appearance = self._choose(entry, anchor_row, anchor.size)
+        if not recipe:
+            return [image for _, image in images_with_rows], appearance
+        return [
+            self._render(image, entry, row, recipe, anchor_frames if row == anchor_row else {})
+            for row, image in images_with_rows
+        ], appearance
+
+    def __call__(self, image, entry, row):
+        images, appearance = self.apply_sequence([(row, image)], entry, row)
+        return images[0], appearance

@@ -37,10 +37,20 @@ def _feather_weights(mask):
     return weights[mask].astype(np.float32)[:, None]
 
 
-def recolor_head(image, parquet_path, row, camera, palettes):
-    """Change the two masked surfaces at native resolution before pad/resize."""
+def recolor_head_sequence(images_with_rows, parquet_path, camera, palettes):
+    """Draw one palette for all frames and apply each frame's native-resolution masks."""
     fields = mask_fields(camera)
     table = _mask_rows(parquet_path, fields)
+    colors = palettes[0] if len(palettes) == 1 else palettes[np.random.randint(len(palettes))]
+    return [_recolor_head(image, table, fields, row, parquet_path, colors)
+            for row, image in images_with_rows]
+
+
+def recolor_head(image, parquet_path, row, camera, palettes):
+    return recolor_head_sequence([(row, image)], parquet_path, camera, palettes)[0]
+
+
+def _recolor_head(image, table, fields, row, parquet_path, colors):
     if table["frame_index"][row].as_py() != row:
         raise ValueError(f"Background mask row {row} does not match frame_index in {parquet_path}")
     surface, floor = [_decode_mask(table[key][row].as_py(), image.size) for key in fields]
@@ -48,7 +58,6 @@ def recolor_head(image, parquet_path, row, camera, palettes):
         raise ValueError(f"Background masks overlap at row {row} in {parquet_path}")
     image = image.convert("RGB")
     output = np.array(image)
-    colors = palettes[0] if len(palettes) == 1 else palettes[np.random.randint(len(palettes))]
     for mask, (dark, light) in zip((surface, floor), colors, strict=True):
         if not mask.any():
             continue

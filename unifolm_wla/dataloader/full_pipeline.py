@@ -12,6 +12,8 @@ import torch
 from PIL import Image, ImageOps
 from torch.utils.data import DataLoader, Dataset
 
+from unifolm_wla.image_history import VIDEO_FPS, history_rows as image_rows, image_history_offsets
+
 from .recolor_config import palette_colors, recolor_surfaces, resolve_palettes, resolve_training_palettes
 
 CAMERAS = (("front_head", "head_left"), ("left_hand", "cam_wrist_left"),
@@ -202,24 +204,39 @@ def video_reader(path):
     container = av.open(path)
     stream = container.streams.video[0]
     stream.thread_count = 1
-    if stream.average_rate != 20:
+    if stream.average_rate != VIDEO_FPS:
         container.close()
         raise AssertionError(path)
     _video_readers[path] = container
     return container
 
 
-def read_frame(path, index):
+def read_frames_sorted(path, sorted_rows):
+    """Decode requested, strictly increasing frame indices with a single seek."""
+    if not len(sorted_rows):
+        return []
+    if sorted_rows[0] < 0 or any(a >= b for a, b in zip(sorted_rows, sorted_rows[1:])):
+        raise ValueError("Video frame indices must be nonnegative and strictly increasing.")
     container = video_reader(path)
     stream = container.streams.video[0]
-    target = Fraction(int(index), 20)
-    container.seek(int(target / stream.time_base), stream=stream, backward=True, any_frame=False)
+    targets = [Fraction(int(row), VIDEO_FPS) for row in sorted_rows]
+    container.seek(int(targets[0] / stream.time_base), stream=stream, backward=True, any_frame=False)
+    images = []
     for frame in container.decode(stream):
         timestamp = frame.pts * stream.time_base
-        if timestamp >= target:
-            assert timestamp == target, (path, index, timestamp)
-            return frame.to_image()
-    raise IndexError((path, index))
+        target = targets[len(images)]
+        if timestamp < target:
+            continue
+        if timestamp != target:
+            break
+        images.append(frame.to_image())
+        if len(images) == len(targets):
+            return images
+    raise IndexError((path, sorted_rows[len(images)]))
+
+
+def read_frame(path, index):
+    return read_frames_sorted(path, [index])[0]
 
 
 DEFAULT_BACKGROUND_RECOLOR_PROBABILITY = 0.5
@@ -249,7 +266,8 @@ class FullPipelineDataset(Dataset):
     def __init__(self, manifest_path, statistics_path, history_frames=0, *,
                  background_recolor=False, prompt_mode=None,
                  background_recolor_probability=DEFAULT_BACKGROUND_RECOLOR_PROBABILITY,
-                 head_camera="front_head", recolor_palettes=None, table_appearance=None):
+                 head_camera="front_head", recolor_palettes=None, table_appearance=None,
+                 image_offsets=()):
         manifest = json.loads(Path(manifest_path).read_text())
         self.episodes = manifest["episodes"]
         if manifest.get("source_format") == "mpds" or any("mpds_path" in e for e in self.episodes):
@@ -279,6 +297,7 @@ class FullPipelineDataset(Dataset):
             self.recolor_palettes = palette_colors(head_camera, palettes)
         self.history_frames = int(history_frames)
         assert self.history_frames in (0, 50)
+        self.image_offsets = np.asarray(image_offsets, dtype=np.int64)
         self.prompt = manifest["prompt"]
         self.ends = np.cumsum([len(e["valid_rows"]) for e in self.episodes])
         self.statistics = json.loads(Path(statistics_path).read_text())["full_pipeline"]
@@ -313,19 +332,35 @@ class FullPipelineDataset(Dataset):
             state, state_mask = pack_state((raw_state - self.so) / self.ss)
         action = ((action - self.ao) / self.asc).astype(np.float32)
         assert action.shape == (50, 114) and np.isfinite(action).all()
-        images = [read_frame(entry["videos"][key], row) for key, _ in self.cameras]
+        head_rows = [row]
+        if self.image_offsets.size:
+            hist_rows, hist_valid = image_rows(
+                row, self.image_offsets, state_valid=row_state_valid if parquet else None,
+            )
+            head_rows = [*hist_rows[hist_valid].tolist(), row]
+        head_images = read_frames_sorted(entry["videos"][self.head_camera], head_rows)
         probability = self.background_recolor_probability
         if self.table_appearance is not None:
-            images[0], appearance = self.table_appearance(images[0], entry, row)
+            head_images, appearance = self.table_appearance.apply_sequence(
+                list(zip(head_rows, head_images, strict=True)), entry, row,
+            )
         elif probability == 1.0 or (probability > 0 and np.random.random() < probability):
-            from .background_recolor import recolor_head
-            images[0] = recolor_head(images[0], entry["background_masks_parquet"], row,
-                                     self.head_camera, self.recolor_palettes)
-        images = [pad_resize(image) for image in images]
+            from .background_recolor import recolor_head_sequence
+            head_images = recolor_head_sequence(
+                list(zip(head_rows, head_images, strict=True)), entry["background_masks_parquet"],
+                self.head_camera, self.recolor_palettes,
+            )
+        images = [pad_resize(head_images[-1])]
+        images.extend(pad_resize(read_frame(entry["videos"][key], row)) for key, _ in self.cameras[1:])
         example = {"image": images, "image_roles": [role for _, role in self.cameras],
                 "lang": self.prompt, "state": state, "state_mask": state_mask,
                 "action": action, "action_mask": np.ones(114, dtype=bool),
                 "arm_type": "dual_with_legs", "robot_type": "unitree"}
+        if self.image_offsets.size:
+            valid_images = iter(head_images[:-1])
+            blank = Image.new("RGB", (448, 320))
+            example["image_history"] = [pad_resize(next(valid_images)) if ok else blank for ok in hist_valid]
+            example["image_history_valid"] = hist_valid
         if self.table_appearance is not None:
             example["table_appearance"] = appearance
         if self.history_frames:
@@ -339,6 +374,7 @@ class FullPipelineDataset(Dataset):
                 history_centers = z['centers'][rows]
                 raw = np.concatenate((z['arm_state'][history_centers], z['hand_state'][history_centers]), axis=-1)
             example['state_history'], example['state_history_mask'] = pack_history(raw, valid, self.so, self.ss)
+        if self.history_frames or self.prompt_mode is not None:
             draw = 0.0 if self.prompt_mode == 'full_only' else np.random.random()
             if draw < .5:
                 source, prompt = 'full', self.prompt
@@ -376,6 +412,7 @@ def build_full_pipeline_dataloader(cfg, collate_fn=None):
         recolor_palettes=resolve_training_palettes(data) if probability > 0 else None,
         prompt_mode=data.get("prompt_mode"),
         table_appearance=table_appearance,
+        image_offsets=image_history_offsets(data),
     )
     # Accelerate shards the ordinary dataloader exactly once across ranks.
     loader_kwargs = dict(

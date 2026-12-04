@@ -8,6 +8,7 @@ from transformers import PretrainedConfig
 from transformers.feature_extraction_utils import BatchFeature
 
 from unifolm_wla.model.modules.action_model.DiT_modules.mmdit import DiT
+from .rtc_training import apply_rtc_prefix, pack_inference_prefix
 from unifolm_wla.model.modules.action_model.flow_matching_head.action_encoder import (
     SinusoidalPositionalEncoding,
     swish,
@@ -254,7 +255,6 @@ class MMDiTFlowmatchingActionHead(nn.Module):
         rtc_loss_mask = None
         rtc = self.full_config.framework.action_model.get('training_rtc', None)
         if self.training and rtc is not None and rtc.enabled:
-            from .rtc_training import apply_rtc_prefix
             assert 0 <= rtc.min_prefix <= rtc.max_prefix < H
             lengths = torch.randint(rtc.min_prefix, rtc.max_prefix+1, (B,), device=device)
             enabled = torch.rand(B, device=device) < rtc.probability
@@ -313,19 +313,31 @@ class MMDiTFlowmatchingActionHead(nn.Module):
         action_mask: torch.Tensor = None,
         encoder_attention_mask=None,
         body_type_ids: torch.Tensor = None,
+        rtc_prefix_actions=None,
+        rtc_prefix_lengths=None,
+        noise=None,
     ) -> torch.Tensor:
         batch_size = vl_embs.shape[0]
         device = vl_embs.device
-        actions = torch.randn(
-            size=(batch_size, self.action_horizon, self.action_output_dim),
-            dtype=vl_embs.dtype,
-            device=device,
-        )
+        shape = (batch_size, self.action_horizon, self.action_output_dim)
+        actions = (torch.randn(shape, dtype=vl_embs.dtype, device=device) if noise is None
+                   else torch.as_tensor(noise, device=device))
+        if actions.shape != shape:
+            raise ValueError("Initial noise must match the action chunk shape.")
 
         mask_part = None
         if action_mask is not None:
             mask_part = action_mask.float().unsqueeze(1).expand(-1, self.action_horizon, -1).contiguous()
             actions = actions * mask_part
+
+        prefix = None
+        if rtc_prefix_lengths is not None or rtc_prefix_actions is not None:
+            if rtc_prefix_lengths is None:
+                raise ValueError("RTC prefix lengths are required with prefix actions.")
+            prefix_actions, prefix = pack_inference_prefix(
+                rtc_prefix_actions, rtc_prefix_lengths, shape, device, torch.float32,
+            )
+            actions = torch.where(prefix[..., None], prefix_actions, actions)
 
         num_steps = self.num_inference_timesteps
         dt = 1.0 / num_steps
@@ -336,6 +348,8 @@ class MMDiTFlowmatchingActionHead(nn.Module):
             t_cont = step / float(num_steps)
             t_discretized = int(t_cont * self.num_timestep_buckets)
             timesteps_tensor = torch.full(size=(batch_size,), fill_value=t_discretized, device=device)
+            if prefix is not None:
+                timesteps_tensor = torch.where(prefix, self.num_timestep_buckets, timesteps_tensor[:, None])
 
             encoder_input = torch.cat([actions, mask_part], dim=2) if mask_part is not None else actions
             action_features = self.action_encoder(encoder_input, timesteps_tensor)
@@ -362,6 +376,8 @@ class MMDiTFlowmatchingActionHead(nn.Module):
                 if mask_part is not None
                 else actions + dt * pred_velocity
             )
+            if prefix is not None:
+                actions = torch.where(prefix[..., None], prefix_actions, actions)
         return actions
 
     @property

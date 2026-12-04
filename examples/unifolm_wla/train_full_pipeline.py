@@ -88,8 +88,11 @@ def main():
     parser.add_argument("--num-workers", type=int, help="Override configured dataloader num_workers")
     parser.add_argument("--resume")
     parser.add_argument("--validate-smoke", action="store_true", help="Run full validation at the final smoke step")
+    parser.add_argument("--checkpoint-smoke", action="store_true", help="Save a resumable checkpoint at the final smoke step")
     parser.add_argument("--fp8-opt", action="store_true", help="Enable SM90 native FP8 training optimization suite (fp8_opt)")
     args = parser.parse_args()
+    if args.checkpoint_smoke and not args.smoke_steps:
+        parser.error("--checkpoint-smoke requires --smoke-steps")
     cfg = OmegaConf.load(args.config)
     data = cfg.datasets.vla_data
     manifest, recolor_probability = resolve_training_data(data)
@@ -455,7 +458,8 @@ def main():
                         f.write(json.dumps(record) + "\n")
                     if run and (step == 1 or step % cfg.trainer.logging_frequency == 0):
                         run.log(record)
-            if not args.smoke_steps and (step % cfg.trainer.save_interval == 0 or step == max_steps):
+            if ((not args.smoke_steps and (step % cfg.trainer.save_interval == 0 or step == max_steps))
+                    or (args.checkpoint_smoke and step == max_steps)):
                 save_checkpoint(accelerator, model, out, step, epoch, batches_in_epoch)
             if validation and (step % cfg.validation.interval == 0 or step == max_steps):
                 validation.infer(model, step)

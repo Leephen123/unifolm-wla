@@ -104,30 +104,9 @@ def _build_state_tensor(examples: list, device, dtype, training: bool = True) ->
     state = torch.tensor(np.array([e["state"] for e in examples]), device=device, dtype=dtype)
     has_mask = "state_mask" in examples[0]
 
-    if has_mask:
-        state_mask = torch.tensor(np.array([e["state_mask"] for e in examples]), device=device, dtype=dtype)
-
-    if training:
-        batch_size = state.shape[0]
-        rand_vals = torch.rand((batch_size,) + (1,) * (state.ndim-1), device=device)
-        is_zero = rand_vals < 0.1
-        is_noise = (rand_vals >= 0.1) & (rand_vals < 0.4)
-
-        if is_noise.any():
-            noise = torch.randn_like(state) * 0.1
-            if has_mask:
-                noise = noise * (state_mask > 0).to(dtype)
-            state = torch.where(is_noise, state + noise, state)
-
-        if is_zero.any():
-            state = torch.where(is_zero, torch.zeros_like(state), state)
-            if has_mask:
-                state_mask = torch.where(is_zero, torch.zeros_like(state_mask), state_mask)
-
-    if has_mask:
-        state = torch.cat([state, state_mask], dim=-1)
-
-    return state.unsqueeze(1)
+    state_mask = (torch.tensor(np.array([e["state_mask"] for e in examples]), device=device, dtype=dtype)
+                  if has_mask else None)
+    return _apply_state_augmentation(state, state_mask, training)
 
 
 @dataclass
@@ -276,6 +255,25 @@ class Qwen_MMDiT(baseframework):
         state = _build_state_tensor(examples, device, torch.float32, training=self.training)
         return state.squeeze(1) if state is not None else None
 
+
+    def _encode_action_context(self, qwen_inputs, examples):
+        suffix_start = qwen_inputs.pop("current_suffix_start", None)
+        keys_mask = qwen_inputs.get("attention_mask")
+        assistant_mask = qwen_inputs.pop("assistant_mask", None)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            outputs = self.qwen_vl_interface(
+                **qwen_inputs, robot_states=self._build_projector_state(examples),
+                output_attentions=False, output_hidden_states=suffix_start is None, return_dict=True,
+            )
+        if suffix_start is not None:
+            hidden = outputs.last_hidden_state[:, suffix_start:].contiguous()
+            return hidden, None if keys_mask is None else keys_mask[:, suffix_start:].bool()
+
+        keys_mask = keys_mask.bool() if keys_mask is not None else None
+        if assistant_mask is not None:
+            keys_mask = (~assistant_mask) & keys_mask if keys_mask is not None else ~assistant_mask
+        return outputs.hidden_states[-1], keys_mask
+
     def forward(
         self,
         examples: List[dict] = None,
@@ -294,30 +292,10 @@ class Qwen_MMDiT(baseframework):
             images=batch_images, instructions=instructions, solutions=solutions,
             image_roles=[e.get("image_roles") for e in examples],
             arm_types=[e.get("arm_type") for e in examples],
+            image_history=[e["image_history"] for e in examples] if "image_history" in examples[0] else None,
+            image_history_valid=np.stack([e["image_history_valid"] for e in examples]) if "image_history_valid" in examples[0] else None,
         )
-        backbone_attention_mask = qwen_inputs.get("attention_mask", None)
-        assistant_mask = qwen_inputs.pop("assistant_mask", None)
-
-        robot_states = self._build_projector_state(examples)
-
-        with torch.autocast("cuda", dtype=torch.bfloat16):
-            qwenvl_outputs = self.qwen_vl_interface(
-                **qwen_inputs,
-                robot_states=robot_states,
-                output_attentions=False,
-                output_hidden_states=True,
-                return_dict=True,
-            )
-            last_hidden = qwenvl_outputs.hidden_states[-1]  # [B, L, H]
-
-        # Mask the assistant turn out of the DiT joint-attention keys so the
-        # action tokens cannot attend to their own (leaked) discretised targets.
-        keys_attn_mask = (
-            backbone_attention_mask.to(dtype=torch.bool)
-            if backbone_attention_mask is not None else None
-        )
-        if assistant_mask is not None:
-            keys_attn_mask = (~assistant_mask) & keys_attn_mask if keys_attn_mask is not None else ~assistant_mask
+        last_hidden, keys_attn_mask = self._encode_action_context(qwen_inputs, examples)
 
         with torch.autocast("cuda", dtype=torch.bfloat16):
             if prepacked is not None and "action" in prepacked:
@@ -397,20 +375,10 @@ class Qwen_MMDiT(baseframework):
             arm_types=[e.get("arm_type") for e in examples],
             # Continuous-action training uses solutions=None and includes this header.
             add_generation_prompt=True,
+            image_history=[e["image_history"] for e in examples] if "image_history" in examples[0] else None,
+            image_history_valid=np.stack([e["image_history_valid"] for e in examples]) if "image_history_valid" in examples[0] else None,
         )
-        backbone_attention_mask = qwen_inputs.get("attention_mask", None)
-        if backbone_attention_mask is not None:
-            backbone_attention_mask = backbone_attention_mask.to(dtype=torch.bool)
-        robot_states = self._build_projector_state(examples)
-        with torch.autocast("cuda", dtype=torch.bfloat16):
-            qwenvl_outputs = self.qwen_vl_interface(
-                **qwen_inputs,
-                robot_states=robot_states,
-                output_attentions=False,
-                output_hidden_states=True,
-                return_dict=True,
-            )
-            last_hidden = qwenvl_outputs.hidden_states[-1]
+        last_hidden, backbone_attention_mask = self._encode_action_context(qwen_inputs, examples)
 
         state = (
             None if self._use_state_projector
@@ -431,10 +399,13 @@ class Qwen_MMDiT(baseframework):
 
         body_type_ids = self._build_body_type_ids(examples, last_hidden.device)
 
-        with torch.autocast("cuda", dtype=torch.float32):
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.action_model.dtype == torch.bfloat16):
             pred_actions = self.action_model.predict_action(
                 last_hidden, state, action_mask=action_mask,
                 encoder_attention_mask=backbone_attention_mask, body_type_ids=body_type_ids,
+                rtc_prefix_actions=kwargs.get("rtc_prefix_actions"),
+                rtc_prefix_lengths=kwargs.get("rtc_prefix_lengths"),
+                noise=kwargs.get("noise"),
             )
 
         normalized_actions = pred_actions.detach().cpu().numpy()

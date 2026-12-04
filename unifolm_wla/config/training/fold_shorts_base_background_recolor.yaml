@@ -1,4 +1,4 @@
-run_id: wla_1013-1113_fold_the_short_jeans_old_glove_recolor_state10hz
+run_id: wla_1013-1113_fold_the_short_jeans_old_glove_recolor_image_history_10s
 run_root_dir: /storage/wangdonglinLab/weizhenyu/liyifan/unifolm-wla/runs
 seed: 42
 wandb_entity: ${oc.env:WANDB_ENTITY,null}
@@ -62,9 +62,10 @@ datasets:
     per_device_batch_size: 64
     num_workers: 6
     prompt_mode: full_only
-    history_frames: 50
-    history_seconds: 5
-    text_max_length: 640
+    history_frames: 0
+    image_history_seconds: 10
+    image_history_stride_seconds: 1
+    text_max_length: 0
     caption_path: null
 trainer:
   gpus_per_node: 8
@@ -125,7 +126,7 @@ validation:
   - 19
   - 20
   - 21
-  experiment_id: wla_1013-1113_fold_the_short_jeans_old_glove_recolor_state10hz
+  experiment_id: wla_1013-1113_fold_the_short_jeans_old_glove_recolor_image_history_10s
   dataset: /storage/wangdonglinLab/weizhenyu/liyifan/unifolm-wla/dataset/Fold_the_short_jeans_dt_yaw_long_history/eval/Fold_the_short_jeans_eval_lerobot
   reference: /storage/wangdonglinLab/weizhenyu/liyifan/unifolm-wla/dataset/Fold_the_short_jeans_dt_yaw_long_history/eval/prepared
 training_optimization: blocks_worker
@@ -138,4 +139,4 @@ checkpoint_retention:
   - hand_rmse
   - rotation_mean_deg
   - rotation_rmse_deg
-output_dir: /storage/wangdonglinLab/weizhenyu/liyifan/unifolm-wla/runs/wla_1013-1113_fold_the_short_jeans_old_glove_recolor_state10hz
+output_dir: /storage/wangdonglinLab/weizhenyu/liyifan/unifolm-wla/runs/wla_1013-1113_fold_the_short_jeans_old_glove_recolor_image_history_10s

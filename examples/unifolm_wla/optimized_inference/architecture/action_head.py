@@ -27,8 +27,7 @@ class MLP(nn.Module):
 class ActionEncoder(nn.Module):
     """Encode a (noised) action trajectory together with its diffusion time.
 
-    `timesteps`: one diffusion time per batch item, shape `[B]`, replicated
-    across the `T` action steps. Returns `[B, T, hidden_size]`.
+    Timesteps may be shared per batch item or supplied for every action step.
     """
 
     def __init__(self, action_dim, hidden_size):
@@ -42,7 +41,10 @@ class ActionEncoder(nn.Module):
 
     def forward(self, actions, timesteps):
         B, T, _ = actions.shape
-        timesteps = timesteps.unsqueeze(1).expand(-1, T)  # [B] -> [B, T]
+        if timesteps.ndim == 1:
+            timesteps = timesteps.unsqueeze(1).expand(-1, T)
+        else:
+            assert timesteps.shape == (B, T)
 
         a_emb = self.layer1(actions)
         tau_emb = self.pos_encoding(timesteps).to(dtype=a_emb.dtype)  # [B, T, w]

@@ -3,6 +3,9 @@ from types import SimpleNamespace
 
 import numpy as np
 import torch
+from torch.nn import functional as F
+
+from unifolm_wla.image_history import image_history_offsets
 
 
 _PREPACK_ARRAY_KEYS = (
@@ -52,6 +55,7 @@ class CPUInputsCollator:
     def __init__(self, cfg):
         self.cfg = cfg
         self.interface = None
+        self.history_count = len(image_history_offsets(cfg.datasets.vla_data))
         self._template_cache = OrderedDict()
         self._trim_full_only = cfg.datasets.vla_data.get("prompt_mode") == "full_only"
 
@@ -77,21 +81,26 @@ class CPUInputsCollator:
             )
 
     def _get_text_template(self, example):
-        from unifolm_wla.model.modules.vlm.QWen3 import _QWen3_VL_Interface
+        from unifolm_wla.model.modules.vlm.QWen3 import _QWen3_VL_Interface, pack_image_history_prompt
 
         key = (tuple(example["image_roles"]), example["lang"], example["arm_type"])
         cached = self._template_cache.get(key)
         if cached is not None:
             self._template_cache.move_to_end(key)
             return cached
-        single = _QWen3_VL_Interface.build_qwenvl_inputs(
-            self.interface,
-            images=[example["image"]],
-            instructions=[example["lang"]],
-            image_roles=[example["image_roles"]],
-            arm_types=[example["arm_type"]],
-        )
-        entry = {k: v.clone() for k, v in single.items() if k != "pixel_values"}
+        if self.history_count:
+            entry = pack_image_history_prompt(
+                self.interface.processor, [example["lang"]], [example["arm_type"]], self.history_count,
+            )
+        else:
+            single = _QWen3_VL_Interface.build_qwenvl_inputs(
+                self.interface,
+                images=[example["image"]],
+                instructions=[example["lang"]],
+                image_roles=[example["image_roles"]],
+                arm_types=[example["arm_type"]],
+            )
+            entry = {k: v.clone() for k, v in single.items() if k != "pixel_values"}
         entry["_all_valid"] = bool(entry["attention_mask"].all().item())
         if len(self._template_cache) >= 4096:
             self._template_cache.popitem(last=False)
@@ -117,22 +126,32 @@ class CPUInputsCollator:
                     first["attention_mask"].expand(batch_size, -1).contiguous()
                 )
         else:
+            width = max(t["input_ids"].shape[1] for t in templates)
+
+            def pad(key, value=0):
+                return torch.cat([F.pad(t[key], (0, width - t[key].shape[1]), value=value)
+                                  for t in templates], dim=0)
+
             prepared_inputs = {
-                "input_ids": torch.cat([t["input_ids"] for t in templates], dim=0),
+                "input_ids": pad("input_ids", value=self.interface.processor.tokenizer.pad_token_id),
                 "image_grid_thw": torch.cat([t["image_grid_thw"] for t in templates], dim=0),
             }
             if "mm_token_type_ids" in first:
-                prepared_inputs["mm_token_type_ids"] = torch.cat(
-                    [t["mm_token_type_ids"] for t in templates], dim=0
-                )
-            if not all(t["_all_valid"] for t in templates):
-                prepared_inputs["attention_mask"] = torch.cat(
-                    [t["attention_mask"] for t in templates], dim=0
-                )
+                prepared_inputs["mm_token_type_ids"] = pad("mm_token_type_ids")
+            if not all(t["_all_valid"] and t["input_ids"].shape[1] == width for t in templates):
+                prepared_inputs["attention_mask"] = pad("attention_mask")
 
-        # Pack uint8 RGB images (8x smaller IPC than float32 pixel_values); patchify on GPU.
+
+        if self.history_count:
+            prepared_inputs.update(
+                image_history_slot_length=first["image_history_slot_length"],
+                current_suffix_start=first["current_suffix_start"],
+                image_history_valid=torch.from_numpy(np.stack([e["image_history_valid"] for e in examples])),
+            )
+
+        # Pack uint8 RGB images for GPU patchification.
         raw_images = np.stack(
-            [np.asarray(im, dtype=np.uint8) for e in examples for im in e["image"]],
+            [np.asarray(im, dtype=np.uint8) for e in examples for im in (*e.get("image_history", ()), *e["image"])],
             axis=0,
         )
         prepared_inputs["raw_images_u8"] = torch.from_numpy(raw_images)
@@ -147,7 +166,7 @@ class CPUInputsCollator:
                 )
 
         # Strip PIL images and already-stacked arrays from a shallow copy (never mutate caller's list).
-        drop_keys = set(prepared_tensors.keys()) | {"image"}
+        drop_keys = set(prepared_tensors.keys()) | {"image", "image_history", "image_history_valid"}
         stripped_examples = [
             {"image": [], **{k: v for k, v in e.items() if k not in drop_keys}}
             for e in examples
@@ -160,7 +179,10 @@ class CPUInputsCollator:
 
 
 def use_worker_inputs(model):
+    from unifolm_wla.model.modules.vlm.history_attention import image_history_attention_mask
+
     current = {}
+    history_count = len(image_history_offsets(model.config.datasets.vla_data))
     ip = model.qwen_vl_interface.processor.image_processor
     patch_size = int(ip.patch_size)
     temporal_patch_size = int(ip.temporal_patch_size)
@@ -182,8 +204,16 @@ def use_worker_inputs(model):
         if "attention_mask" in inputs and inputs["attention_mask"] is not None:
             assert inputs["attention_mask"].shape == inputs["input_ids"].shape
         grid = inputs["image_grid_thw"]
-        assert grid.shape == (size * 3, 3) and bool((grid == grid.new_tensor([1, 20, 28])).all())
+        assert grid.shape == (size * (3 + history_count), 3) and bool((grid == grid.new_tensor([1, 20, 28])).all())
         assert "assistant_mask" not in inputs
+
+        if history_count:
+            history_valid = inputs.pop("image_history_valid")
+            inputs["image_history_attention_mask"] = image_history_attention_mask(
+                inputs["input_ids"].shape[1], inputs["image_history_slot_length"], history_valid,
+                token_valid=inputs.get("attention_mask"),
+            )
+            inputs["image_history_count"] = history_count
 
         raw_u8 = inputs.pop("raw_images_u8", None)
         if raw_u8 is not None:
@@ -206,11 +236,11 @@ def use_worker_inputs(model):
         finally:
             model._prepacked_tensors = None
 
-    def predict_action(batch):
+    def predict_action(batch, **kwargs):
         examples = select(batch)
         model._prepacked_tensors = batch.get("prepared_tensors")
         try:
-            return original_predict(examples)
+            return original_predict(examples, **kwargs)
         finally:
             model._prepacked_tensors = None
 
