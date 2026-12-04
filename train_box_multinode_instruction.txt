@@ -16,7 +16,7 @@ bash train_box_multinode.sh --nodes=4 --nodelist=nv-h100-010,nv-h100-011,nv-h100
 
 # 默认配置（--config 支持相对于项目根目录的路径或绝对路径）：
 # runs/wla_1013-1113_fold_the_short_jeans_mix_glove_recolor/config.yaml
-bash train_box_multinode.sh --config runs/wla_1013-1124_fold_the_jeans_mix_glove_recolor_with_mistake_hand_ee_pose_input/config.yaml --nodes=4 --nodelist=nv-h100-031,nv-h100-015,nv-h100-010,nv-h100-011
+bash train_box_multinode.sh --config runs/wla_1013-1120_1124-1201_fold_the_jeans_mix_glove_recolor_with_mistake_mpds/config.yaml --nodes=3 --nodelist=nv-h100-031,nv-h100-015,nv-h100-011
 
 # 恢复训练：必须指定完整且仍保留优化器状态的 checkpoint 目录。
 # 将下方 20000 替换为实际 checkpoint 步数目录。

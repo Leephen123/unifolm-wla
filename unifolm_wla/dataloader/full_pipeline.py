@@ -1,8 +1,13 @@
-"""Our current-state47 / incoming-root-delta action114 data contract."""
+"""MPDS-only current-state47 / incoming-root-delta action114 training data contract.
+
+Note: Small video/state helpers (`CAMERAS`, `STATE_SLOTS`, `cameras_for_head`, `pad_resize`,
+`pack_state`, `video_reader`, `read_frame`) are retained for open-loop evaluation and
+state-history packing. Training data loading on branch 'zbh-unifolm-mpds' strictly accepts MPDS manifests;
+use branch 'zbh-unifolm-lerobot' for LeRobot training datasets.
+"""
 
 import json
 from collections import OrderedDict
-from functools import lru_cache
 from fractions import Fraction
 from math import gcd
 from pathlib import Path
@@ -12,6 +17,7 @@ import torch
 from PIL import Image, ImageOps
 from torch.utils.data import DataLoader, Dataset, Sampler
 
+from .mpds_backend import read_mpds_sample
 from .recolor_config import palette_colors, recolor_surfaces, resolve_palettes, resolve_training_palettes
 
 CAMERAS = (("front_head", "head_left"), ("left_hand", "cam_wrist_left"),
@@ -21,6 +27,7 @@ STATE_SLOTS = np.array(list(range(48, 54)) + list(range(54, 60)) +
                        list(range(32, 35)) + list(range(0, 7)) +
                        list(range(16, 23)) + list(range(41, 47)) +
                        list(range(10, 16)) + list(range(26, 32)))
+
 WRIST_STATE_SLOTS = np.concatenate((STATE_SLOTS, np.setdiff1d(np.arange(65), STATE_SLOTS)))
 
 
@@ -61,66 +68,7 @@ def pack_state(state47):
     return state, mask
 
 
-@lru_cache(maxsize=8)
-def load_body(path):
-    with np.load(path, allow_pickle=False) as z:
-        return {k: z[k] for k in ("arm_state", "hand_state", "arm_actions", "hand_actions", "centers")}
-
-
-# In both layouts the last slot is current. Select -5.0 s through -0.1 s.
-PARQUET_HISTORY_SLOTS = {
-    100: slice(-51, -1),
-    200: slice(-101, -1, 2),
-}
-
-
-@lru_cache(maxsize=2)
-def load_state_valid_episode(path):
-    import pyarrow as pa
-    import pyarrow.parquet as pq
-
-    columns = ("arm_state", "hand_state", "arm_actions", "hand_actions", "state_valid", "action_valid")
-    table = pq.read_table(path, columns=list(columns))
-    if not len(table):
-        raise ValueError(f"Empty state-valid episode: {path}")
-    first_mask = table["state_valid"][0]
-    if not first_mask.is_valid or not hasattr(first_mask, "values"):
-        raise ValueError(f"Expected a per-state validity list in {path}")
-    state_steps = len(first_mask.values)
-    if state_steps not in PARQUET_HISTORY_SLOTS:
-        raise ValueError(f"Expected 100 or 200 state slots, got {state_steps}: {path}")
-
-    def values(key, width, dtype):
-        column = table[key].combine_chunks()
-        if key == "action_valid" and pa.types.is_boolean(column.type):
-            if column.null_count:
-                raise ValueError(f"Null in {key}: {path}")
-            return column.to_numpy(zero_copy_only=False).reshape(len(table), 1)
-        if pa.types.is_fixed_size_list(column.type):
-            valid_width = column.type.list_size == width
-        elif pa.types.is_list(column.type) or pa.types.is_large_list(column.type):
-            valid_width = np.all(np.diff(column.offsets.to_numpy()) == width)
-        else:
-            raise ValueError(f"Expected a list column {key} in {path}")
-        if not valid_width or column.null_count or column.values.null_count:
-            raise ValueError(f"Invalid width or null in {key}: {path}")
-        if dtype is bool and not pa.types.is_boolean(column.type.value_type):
-            raise ValueError(f"Expected boolean {key} in {path}")
-        return column.flatten().to_numpy(zero_copy_only=False).astype(dtype, copy=False).reshape(len(table), width)
-
-    states = np.concatenate((
-        values("arm_state", state_steps * 35, np.float64).reshape(-1, state_steps, 35),
-        values("hand_state", state_steps * 12, np.float64).reshape(-1, state_steps, 12),
-    ), axis=-1)
-    actions = np.concatenate((
-        values("arm_actions", 5100, np.float64).reshape(-1, 50, 102),
-        values("hand_actions", 600, np.float64).reshape(-1, 50, 12),
-    ), axis=-1)
-    if not np.isfinite(states).all() or not np.isfinite(actions).all():
-        raise ValueError(f"Nonfinite state or action in {path}")
-    return states, actions, values("state_valid", state_steps, bool), values("action_valid", 1, bool)[:, 0]
-
-
+# Retained for open_loop_eval.py and training_validation.py (fixed open-loop validation videos).
 _video_readers = OrderedDict()
 
 
@@ -129,7 +77,7 @@ def video_reader(path):
     if path in _video_readers:
         _video_readers.move_to_end(path)
         return _video_readers[path]
-    if len(_video_readers) == 6:
+    if len(_video_readers) == 24:
         _, oldest = _video_readers.popitem(last=False)
         oldest.close()
     container = av.open(path)
@@ -179,22 +127,36 @@ def resolve_training_data(data):
 
 
 class FullPipelineDataset(Dataset):
+    """MPDS-only training dataset for the current-state47 / action114 contract."""
+
     def __init__(self, manifest_path, statistics_path, history_frames=0, *,
                  background_recolor=False, prompt_mode=None,
                  background_recolor_probability=DEFAULT_BACKGROUND_RECOLOR_PROBABILITY,
                  head_camera="front_head", recolor_palettes=None, table_appearance=None,
-                 hand_ee_pose_input=False):
+                 mpds_feature_map=None, hand_ee_pose_input=False):
         self.hand_ee_pose_input = bool(hand_ee_pose_input)
         manifest = json.loads(Path(manifest_path).read_text())
+        if manifest.get("source_format") != "mpds":
+            raise ValueError(
+                "Branch 'zbh-unifolm-mpds' only supports MPDS training manifests (source_format='mpds'); "
+                f"got source_format={manifest.get('source_format')!r} in {manifest_path}. "
+                "Switch to branch 'zbh-unifolm-lerobot' for LeRobot datasets."
+            )
         self.episodes = manifest["episodes"]
+        if not self.episodes:
+            raise ValueError(f"Empty MPDS training manifest: {manifest_path}")
         self.head_camera = head_camera
         self.cameras = cameras_for_head(head_camera)
+        self.mpds_feature_map = dict(mpds_feature_map) if mpds_feature_map is not None else None
         if manifest.get("head_camera", head_camera) != head_camera:
             raise ValueError(f"Training manifest does not match head camera {head_camera}.")
         for entry in self.episodes:
-            if head_camera not in entry["videos"]:
-                raise ValueError(f"Training manifest lacks {head_camera}: {entry['dataset']} episode "
-                                 f"{entry['episode_index']}.")
+            if not entry.get("mpds_path"):
+                raise ValueError(
+                    "Branch 'zbh-unifolm-mpds' only supports MPDS training episodes with 'mpds_path'; "
+                    f"episode {entry.get('episode_index')} in {manifest_path} is missing 'mpds_path'. "
+                    "Switch to branch 'zbh-unifolm-lerobot' for LeRobot datasets."
+                )
         probability = _recolor_probability(background_recolor_probability)
         self.background_recolor_probability = probability if background_recolor else 0.0
         self.prompt_mode = prompt_mode
@@ -228,66 +190,68 @@ class FullPipelineDataset(Dataset):
         start = 0 if episode_id == 0 else int(self.ends[episode_id - 1])
         entry = self.episodes[episode_id]
         row = entry["valid_rows"][index - start]
-        parquet = entry.get("state_valid_parquet")
-        if parquet:
-            states, actions, state_valid, action_valid = load_state_valid_episode(parquet)
-            if not action_valid[row]:
-                raise ValueError(f"Manifest selected invalid action row {row} in {parquet}")
-            raw_state, action = states[row, -1], actions[row]
-        else:
-            z = load_body(entry["body"])
-            center = int(z["centers"][row])
-            raw_state = np.concatenate((z["arm_state"][center], z["hand_state"][center]))
-            indices = center + np.arange(1, 51)
-            action = np.concatenate((z["arm_actions"][indices], z["hand_actions"][indices]), axis=-1)
-        if parquet and not state_valid[row, -1]:
+        feature_map = entry.get("mpds_feature_map") or self.mpds_feature_map
+        (
+            images,
+            raw_state,
+            state_ok,
+            action,
+            mpds_hist_raw,
+            mpds_hist_valid,
+            mpds_prompt,
+        ) = read_mpds_sample(
+            entry["mpds_path"],
+            row,
+            head_camera=self.head_camera,
+            history_frames=self.history_frames,
+            feature_map=feature_map,
+            row_timestamps=entry.get("row_timestamps"),
+            layout=entry.get("mpds_layout"),
+            body_cache=entry.get("mpds_body_cache"),
+        )
+        if not state_ok:
             width = 65 if self.hand_ee_pose_input else 60
             state, state_mask = np.zeros(width, np.float32), np.zeros(width, bool)
         else:
             state, state_mask = pack_state(normalized_state(raw_state, self.so, self.ss, self.hand_ee_pose_input))
         action = ((action - self.ao) / self.asc).astype(np.float32)
         assert action.shape == (50, 114) and np.isfinite(action).all()
-        images = [read_frame(entry["videos"][key], row) for key, _ in self.cameras]
         probability = self.background_recolor_probability
+        mask_row = entry["mask_rows"][row] if "mask_rows" in entry else row
         if self.table_appearance is not None:
-            images[0], appearance = self.table_appearance(images[0], entry, row)
+            images[0], appearance = self.table_appearance(images[0], entry, mask_row)
         elif probability == 1.0 or (probability > 0 and np.random.random() < probability):
             from .background_recolor import recolor_head
-            images[0] = recolor_head(images[0], entry["background_masks_parquet"], row,
+            images[0] = recolor_head(images[0], entry["background_masks_parquet"], mask_row,
                                      self.head_camera, self.recolor_palettes)
         images = [pad_resize(image) for image in images]
+        # full_only uses the shared training prompt, including when MPDS tasks differ.
+        default_prompt = self.prompt if self.prompt_mode == "full_only" else (mpds_prompt or self.prompt)
         example = {"image": images, "image_roles": [role for _, role in self.cameras],
-                "lang": self.prompt, "state": state, "state_mask": state_mask,
-                "action": action, "action_mask": np.ones(114, dtype=bool),
-                "arm_type": "dual_with_legs", "robot_type": "unitree"}
+                   "lang": default_prompt, "state": state, "state_mask": state_mask,
+                   "action": action, "action_mask": np.ones(114, dtype=bool),
+                   "arm_type": "dual_with_legs", "robot_type": "unitree"}
         if self.table_appearance is not None:
             example["table_appearance"] = appearance
         if self.history_frames:
-            from .state_history import history_rows, pack_history
-            if parquet:
-                history_slots = PARQUET_HISTORY_SLOTS[states.shape[1]]
-                raw = states[row, history_slots]
-                valid = state_valid[row, history_slots]
-            else:
-                rows, valid = history_rows(row)
-                history_centers = z['centers'][rows]
-                raw = np.concatenate((z['arm_state'][history_centers], z['hand_state'][history_centers]), axis=-1)
-            example['state_history'], example['state_history_mask'] = pack_history(
-                raw, valid, self.so, self.ss, self.hand_ee_pose_input)
-            draw = 0.0 if self.prompt_mode == 'full_only' else np.random.random()
+            from .state_history import pack_history
+            example["state_history"], example["state_history_mask"] = pack_history(
+                mpds_hist_raw, mpds_hist_valid, self.so, self.ss, self.hand_ee_pose_input
+            )
+            draw = 0.0 if self.prompt_mode == "full_only" else np.random.random()
             if draw < .5:
-                source, prompt = 'full', self.prompt
+                source, prompt = "full", default_prompt
             elif draw < .75:
-                source, prompt = 'scene', entry['scene_prompt']
+                source, prompt = "scene", entry["scene_prompt"]
             else:
                 from bisect import bisect_right
-                captions = entry['captions']
-                k = bisect_right([c['start'] for c in captions], row) - 1
-                if k >= 0 and row < captions[k]['end']:
-                    source, prompt = 'caption', captions[k]['text']
+                captions = entry["captions"]
+                k = bisect_right([c["start"] for c in captions], row) - 1
+                if k >= 0 and row < captions[k]["end"]:
+                    source, prompt = "caption", captions[k]["text"]
                 else:
-                    source, prompt = 'caption_missing_scene', entry['scene_prompt']
-            example['lang'], example['prompt_source'] = prompt, source
+                    source, prompt = "caption_missing_scene", entry["scene_prompt"]
+            example["lang"], example["prompt_source"] = prompt, source
         return example
 
 
@@ -377,14 +341,25 @@ class EpochGroupSampler(Sampler):
         yield from indices[torch.randperm(len(indices), generator=generator)].tolist()
 
 
-def build_full_pipeline_dataloader(cfg):
+
+def build_full_pipeline_dataloader(cfg, collate_fn=None):
     data = cfg.datasets.vla_data
+    dataset_py = data.get("dataset_py", "mpds")
+    if dataset_py != "mpds":
+        raise ValueError(
+            f"Branch 'zbh-unifolm-mpds' only supports MPDS training (dataset_py='mpds'); got dataset_py={dataset_py!r}. "
+            "Switch to branch 'zbh-unifolm-lerobot' for LeRobot datasets."
+        )
     assert list(data.image_size_wh) == [448, 320]
     manifest, probability = resolve_training_data(data)
     table_appearance = None
     if data.get("table_appearance") is not None:
         from .table_appearance import TableAppearance
         table_appearance = TableAppearance(data, manifest, cfg.seed)
+    mpds_feature_map = data.get("mpds_feature_map")
+    if mpds_feature_map is not None:
+        from omegaconf import OmegaConf
+        mpds_feature_map = OmegaConf.to_container(mpds_feature_map, resolve=True)
     dataset = FullPipelineDataset(
         manifest, data.statistics_path, data.get("history_frames", 0),
         background_recolor=probability > 0,
@@ -393,6 +368,7 @@ def build_full_pipeline_dataloader(cfg):
         recolor_palettes=resolve_training_palettes(data) if probability > 0 else None,
         prompt_mode=data.get("prompt_mode"),
         table_appearance=table_appearance,
+        mpds_feature_map=mpds_feature_map,
         hand_ee_pose_input=data.get("hand_ee_pose_input", False),
     )
     sampler = None
@@ -405,7 +381,16 @@ def build_full_pipeline_dataloader(cfg):
             "drop_last_samples": len(sampler) % global_batch,
         }), flush=True)
     # Accelerate shards the ordinary dataloader exactly once across ranks.
-    return DataLoader(dataset, batch_size=data.per_device_batch_size, shuffle=sampler is None, sampler=sampler,
-                      num_workers=data.num_workers, collate_fn=collate_examples,
-                      drop_last=True, persistent_workers=data.num_workers > 0,
-                      multiprocessing_context="spawn" if data.num_workers > 0 else None)
+    loader_kwargs = dict(
+        batch_size=data.per_device_batch_size,
+        shuffle=sampler is None,
+        sampler=sampler,
+        num_workers=data.num_workers,
+        collate_fn=collate_examples if collate_fn is None else collate_fn,
+        drop_last=True,
+        persistent_workers=data.num_workers > 0,
+        multiprocessing_context="spawn" if data.num_workers > 0 else None,
+    )
+    if data.num_workers > 0:
+        loader_kwargs["prefetch_factor"] = int(data.get("prefetch_factor", 2))
+    return DataLoader(dataset, **loader_kwargs)

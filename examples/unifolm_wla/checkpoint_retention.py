@@ -1,4 +1,4 @@
-"""Keep task/metric top-five union and the latest recoverable checkpoint."""
+"""Keep the top twenty by mean metric percentile and the latest recoverable checkpoint."""
 import json
 import shutil
 from pathlib import Path
@@ -8,10 +8,27 @@ METRICS = ('root_delta_rmse_m', 'body_xyz_rmse_cm', 'hand_rmse',
 TASKS = ('full_pipeline',)
 
 
-def select_top_five(results):
-    rankings = {task: {metric: sorted(results, key=lambda s: (results[s][task][metric], s))[:5]
-                      for metric in METRICS} for task in TASKS}
-    keep = {step for task in rankings.values() for steps in task.values() for step in steps}
+def select_top_checkpoints(results):
+    rankings, keep = {}, set()
+    for task in TASKS:
+        scores = {step: [] for step in results}
+        for metric in METRICS:
+            ordered = sorted(results, key=lambda s: (results[s][task][metric], s))
+            pos, n = 0, len(ordered)
+            while pos < n:
+                end = pos + 1
+                value = results[ordered[pos]][task][metric]
+                while end < n and results[ordered[end]][task][metric] == value:
+                    end += 1
+                # Match the monitor: smaller errors win; tied values share their mean rank.
+                percentile = 100 * (1 - (pos + end - 1) / (2 * max(n - 1, 1)))
+                for step in ordered[pos:end]:
+                    scores[step].append(percentile)
+                pos = end
+        scores = {step: sum(values) / len(METRICS) for step, values in scores.items()}
+        ordered = sorted(scores, key=lambda step: (-scores[step], step))
+        rankings[task] = {'overall': ordered[:20], 'scores': scores}
+        keep.update(ordered[:20])
     return keep, rankings
 
 
@@ -27,7 +44,7 @@ def prune_checkpoints(out):
         step = int(ready.parent.name)
         results[step] = {task: json.loads((out / 'validation-optimized' / str(step) / 'checkpoint.json').read_text())['metrics']
                          for task in TASKS}
-    keep, rankings = select_top_five(results)
+    keep, rankings = select_top_checkpoints(results)
     keep.add(max(checkpoints))
     # Pending evaluations retain their checkpoint until evaluation completes.
     keep.update(set(checkpoints) - set(results))
@@ -37,7 +54,8 @@ def prune_checkpoints(out):
             assert path.resolve().parent == out / 'checkpoints'
             shutil.rmtree(path)
             removed.append(step)
-    record = {'rankings': rankings, 'retained': sorted(keep), 'removed_now': removed,
+    record = {'policy': 'metric_percentile_mean_top20_plus_latest', 'top_k': 20,
+              'rankings': rankings, 'retained': sorted(keep), 'removed_now': removed,
               'latest_recovery': max(checkpoints)}
     tmp = out / 'checkpoint-retention.json.tmp'
     tmp.write_text(json.dumps(record, indent=2))

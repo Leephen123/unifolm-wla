@@ -66,6 +66,44 @@ UnifoLM-WLA-1.0 是宇树科技全面升级的新一代通用人形机器人基�
 }
 ```
 
+## zbh MPDS 数据分支
+
+`zbh-unifolm-mpds` 使用 MPDS 训练数据；原 LeRobot 流程保存在
+`zbh-unifolm-lerobot` 分支。模型、checkpoint 清理、离线 W&B 和多机启动逻辑沿用 zbh 版本。
+
+读取器要求支持 `application/vnd.mpds.arraycodec` 的 MPDS 实现，以及 PyAV 17.1～18.0。
+本机环境已从现有源码安装；在其他环境中，可用对应源码目录安装：
+
+```bash
+uv pip install --python .venv/bin/python 'av==18.0.0' /path/to/mpds-python
+```
+
+先使用 `mpds_to_delta_yaw` skill 为每个有效 episode 生成
+`data_root_relative_prev_yaw_6D_v2.json`，再准备训练索引、统计和数值缓存：
+
+```bash
+.venv/bin/python scripts/prepare_mpds.py \
+  --mpds-root dataset/mpds_dataset \
+  --dataset-name fold_shorts_mpds \
+  --mode delta_yaw_v2 --workers 4
+```
+
+输出为 `dataset/prepared/fold_shorts_mpds/{manifest.json,dataset_statistics.json,data-acceptance.json,body/}`。
+`body/*.npz` 保存逐帧数值和有效锚点，图像仍从原 MPDS 解码；不复制或重新编码视频。
+提供 `--mask-index` 可同时生成背景 mask manifest，再通过
+`scripts/prepare_table_appearance.py` 分别准备 table/floor 外观缓存。
+
+配置模板为 `unifolm_wla/config/training/fold_shorts_base_mpds.yaml`，默认不启用背景增强。
+现有 `datasets.vla_data.hand_ee_pose_input` 和 `epoch_sampling` 仍可使用；
+采样组路径相对于 `--mpds-root`，默认不配置采样则使用全部有效样本。
+训练期间的固定验证集仍沿用已有 LeRobot 评测数据。
+
+CPU 数据链路检查：
+
+```bash
+.venv/bin/python scripts/test_mpds_pipeline.py
+```
+
 ## 致谢
 
 本项目基于 [starVLA](https://github.com/starVLA/starVLA) 和

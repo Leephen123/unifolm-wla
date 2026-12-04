@@ -5,9 +5,37 @@ import argparse
 import json
 from pathlib import Path
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 
-from prepare_full_pipeline import ACTION_STEPS, REPO, episode_metadata, write_json
+REPO = Path(__file__).resolve().parents[1]
+ACTION_STEPS = 50
+
+
+def read_json(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def write_json(path, value):
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as temporary:
+        temp_path = Path(temporary.name)
+        try:
+            json.dump(value, temporary, ensure_ascii=False)
+            temporary.write("\n")
+            temporary.close()
+            temp_path.replace(path)
+        finally:
+            temp_path.unlink(missing_ok=True)
+
+
+def episode_metadata(root):
+    info = read_json(root / "meta/info.json")
+    if info["codebase_version"] != "v2.1" or info["fps"] != 20:
+        raise ValueError(f"Expected LeRobot v2.1 at 20 FPS: {root}")
+    with (root / "meta/episodes.jsonl").open(encoding="utf-8") as records:
+        episodes = [json.loads(line) for line in records if line.strip()]
+    if not episodes or len({item["episode_index"] for item in episodes}) != len(episodes):
+        raise ValueError(f"Expected nonempty, unique episode metadata: {root}")
+    return info, episodes
 
 VIDEO_FPS = 20
 

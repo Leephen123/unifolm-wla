@@ -14,13 +14,13 @@
 set -euo pipefail
 
 PROJECT_ROOT=/storage/wangdonglinLab/weizhenyu/zbh/unifolm-wla
-CONFIG_PATH=runs/wla_1013-1113_fold_the_short_jeans_mix_glove_recolor/config.yaml
+CONFIG_PATH=unifolm_wla/config/training/fold_shorts_base_mpds.yaml
 TRAIN_ARGS=()
 SBATCH_ARGS=()
 
 usage() {
   echo 'Usage: bash train_box_multinode.sh [--config PATH] [--batch-size N] [--output PATH] [--resume CHECKPOINT] [--smoke-steps N] [Slurm options]'
-  echo 'Defaults: 2 nodes, 8 GPUs/node, mix-glove config; batch/output from config.'
+  echo 'Defaults: 2 nodes, 8 GPUs/node, MPDS config; batch/output from config.'
   echo 'Slurm options: --nodes=2 --nodelist=nv-h100-010,nv-h100-011, etc.'
 }
 

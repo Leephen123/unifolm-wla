@@ -197,8 +197,7 @@ def main():
     scheduler = get_scheduler(cfg.trainer.lr_scheduler_type, optimizer,
         num_warmup_steps=cfg.trainer.num_warmup_steps, num_training_steps=cfg.trainer.max_train_steps,
         scheduler_specific_kwargs=OmegaConf.to_container(cfg.trainer.scheduler_specific_kwargs))
-    loader = build_full_pipeline_dataloader(cfg)
-    loader.collate_fn = CPUInputsCollator(cfg)
+    loader = build_full_pipeline_dataloader(cfg, collate_fn=CPUInputsCollator(cfg))
     loader.pin_memory = True
     model, optimizer, loader = accelerator.prepare(model, optimizer, loader)
     accelerator.register_for_checkpointing(scheduler)
