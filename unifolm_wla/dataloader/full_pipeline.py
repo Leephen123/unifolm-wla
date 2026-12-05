@@ -76,7 +76,8 @@ def _parquet_file(path):
         _parquet_files.move_to_end(path)
         return cached
     if len(_parquet_files) == 32:
-        _parquet_files.popitem(last=False)
+        _, (oldest_pf, _) = _parquet_files.popitem(last=False)
+        oldest_pf.close()
     pf = pq.ParquetFile(path)
     meta = pf.metadata
     rg_ends = np.cumsum([meta.row_group(i).num_rows for i in range(meta.num_row_groups)])

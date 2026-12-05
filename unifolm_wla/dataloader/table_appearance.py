@@ -3,6 +3,7 @@ import hashlib
 import json
 import sqlite3
 import zlib
+from collections import OrderedDict
 from functools import lru_cache
 from pathlib import Path
 
@@ -32,9 +33,20 @@ def table_cache_path(directory, dataset):
     return Path(directory) / f"{name}.sqlite3"
 
 
-@lru_cache(maxsize=16)
+_databases = OrderedDict()
+
+
 def _database(path):
-    return sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)
+    cached = _databases.get(path)
+    if cached is not None:
+        _databases.move_to_end(path)
+        return cached
+    if len(_databases) == 32:
+        _, oldest = _databases.popitem(last=False)
+        oldest.close()
+    connection = sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)
+    _databases[path] = connection
+    return connection
 
 
 @lru_cache(maxsize=16)
