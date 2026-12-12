@@ -69,11 +69,15 @@ class TrainingValidation:
             if owner != accelerator.process_index:
                 continue
             entry = prepare_episode(self.dataset, self.reference, eid)
+            state_valid = entry.get("state_valid", np.ones(len(entry["states"]), dtype=bool))
             self.prepared[eid] = entry
             targets = native_actions(entry["targets"]).reshape(-1, 50, 114)
             examples = []
             for k, anchor in enumerate(entry["anchors"]):
                 state, mask = pack_state(normalized_state(entry["states"][anchor], so, ss, hand_ee_pose_input))
+                if not state_valid[anchor]:
+                    state.fill(0)
+                    mask.fill(False)
                 images = [pad_resize(read_frame(str(self.dataset / f"videos/chunk-000/{camera}/episode_{eid:06d}.mp4"), int(anchor)))
                           for camera, _ in self.cameras]
                 examples.append(dict(image=images, image_roles=[role for _, role in self.cameras], lang=self.prompt,
@@ -84,10 +88,11 @@ class TrainingValidation:
             for k, anchor in enumerate(entry['anchors']):
                 segment = next(s for s in entry['segments'] if s['frame_start'] <= anchor < s['frame_stop_exclusive'])
                 rows, valid = history_rows(int(anchor), segment['frame_start'])
+                valid &= state_valid[rows]
                 raw = entry['states'][rows]
                 examples[k]['state_history'], examples[k]['state_history_mask'] = pack_history(raw, valid, so, ss, hand_ee_pose_input)
                 raw_history.append(np.concatenate((raw, entry['states'][anchor][None]), axis=0))
-                history_valid.append(np.concatenate((valid, [True])))
+                history_valid.append(np.concatenate((valid, [state_valid[anchor]])))
             raw_history, history_valid = np.asarray(raw_history), np.asarray(history_valid)
             self.examples[eid] = examples
             self.batches[eid] = [collator(examples[start:start+self.batch_size])
