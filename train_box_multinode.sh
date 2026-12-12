@@ -80,6 +80,7 @@ echo "config=$CONFIG_PATH wandb_mode=$WANDB_MODE"
 srun --ntasks="$NNODES" --ntasks-per-node=1 --gpus-per-task=8 --kill-on-bad-exit=1 \
   bash -c '
     set -euo pipefail
+    ulimit -n 65536
     cd "$PROJECT_ROOT"
     persistent_cache="$PROJECT_ROOT/logs/compile_cache/$(hostname -s)"
     cache_root=$(mktemp -d "/tmp/wla-compile-${SLURM_JOB_ID}-${SLURM_PROCID}-XXXXXX")
