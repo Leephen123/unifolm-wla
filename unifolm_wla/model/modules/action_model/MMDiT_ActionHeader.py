@@ -313,10 +313,11 @@ class MMDiTFlowmatchingActionHead(nn.Module):
         action_mask: torch.Tensor = None,
         encoder_attention_mask=None,
         body_type_ids: torch.Tensor = None,
+        initial_noise: torch.Tensor = None,
     ) -> torch.Tensor:
         batch_size = vl_embs.shape[0]
         device = vl_embs.device
-        actions = torch.randn(
+        actions = initial_noise if initial_noise is not None else torch.randn(
             size=(batch_size, self.action_horizon, self.action_output_dim),
             dtype=vl_embs.dtype,
             device=device,

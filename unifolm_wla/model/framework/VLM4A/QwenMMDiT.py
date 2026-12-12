@@ -379,7 +379,7 @@ class Qwen_MMDiT(baseframework):
     def predict_action(
         self,
         examples: List[dict],
-        **kwargs: str,
+        *, initial_noise=None, noise_policy=None, **kwargs: str,
     ) -> np.ndarray:
         if isinstance(examples, dict):
             examples = _adapt_multi_source_batch(examples)
@@ -432,9 +432,13 @@ class Qwen_MMDiT(baseframework):
 
         body_type_ids = self._build_body_type_ids(examples, last_hidden.device)
 
+        if noise_policy is not None:
+            if initial_noise is not None:
+                raise ValueError("Specify only one noise source")
+            initial_noise = noise_policy(last_hidden, backbone_attention_mask)
         with torch.autocast("cuda", dtype=torch.float32):
             pred_actions = self.action_model.predict_action(
-                last_hidden, state, action_mask=action_mask,
+                last_hidden, state, action_mask=action_mask, initial_noise=initial_noise,
                 encoder_attention_mask=backbone_attention_mask, body_type_ids=body_type_ids,
             )
 

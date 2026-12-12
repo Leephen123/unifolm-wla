@@ -115,11 +115,14 @@ class Core(nn.Module):
 
     def text(self, images, deepstack, state, history_valid):
         state47 = (state - self.state_offset) / self.state_scale
+        return self.text_normalized(images, deepstack, state47, history_valid, state)
+
+    def text_normalized(self, images, deepstack, state47, history_valid, raw_state=None):
         if self.hand_ee_pose_input:
             from unifolm_wla.dataloader.g1_wrist_fk import compute_wrist_fk18_torch
-            state47 = torch.cat((state47, compute_wrist_fk18_torch(state[..., :35])), dim=-1)
+            state47 = torch.cat((state47, compute_wrist_fk18_torch(raw_state[..., :35])), dim=-1)
         state47 = state47 * history_valid[:,:,None]
-        state60 = torch.zeros(self.batch_size,self.state_frames,self.state_width,device=state.device).index_copy(2,self.state_slots,state47)
+        state60 = torch.zeros(self.batch_size,self.state_frames,self.state_width,device=state47.device).index_copy(2,self.state_slots,state47)
         state_embedding = self.projector.net(torch.cat((state60,self.state_mask * history_valid[:,:,None]),-1).to(torch.bfloat16))
         hidden = self.text_embeddings.index_copy(1,self.image_indices,images.reshape(self.batch_size,420,-1))
         hidden = hidden.index_copy(1,self.state_indices,state_embedding)
@@ -132,18 +135,22 @@ class Core(nn.Module):
         return text.norm(hidden)
 
     def flow_step(self, actions, context, timestep):
+        return actions + .25 * self.velocity(actions, context, timestep)
+
+    def velocity(self, actions, context, timestep):
         head = self.head
-        encoded = head.action_encoder(torch.cat((actions,self.action_mask),-1),timestep)
+        encoded = head.action_encoder(torch.cat((actions,self.action_mask[:len(actions)]),-1),timestep)
         encoded = head._add_action_pos_embed(encoded,actions.device)
-        encoded = head._add_embodiment_embed(encoded,self.body_ids)
+        encoded = head._add_embodiment_embed(encoded,self.body_ids[:len(actions)])
         result = head.model(encoded,encoder_hidden_states=context,timestep=timestep)
-        result = head._add_embodiment_embed_dec(result,self.body_ids)
+        result = head._add_embodiment_embed_dec(result,self.body_ids[:len(actions)])
         velocity = head.action_decoder(result)
-        return actions + .25 * velocity.float()
+        return velocity.float()
 
 
 class Runtime:
-    def __init__(self, source_model, cfg, batch_size=1):
+    def __init__(self, source_model, cfg, batch_size=1, *, noise_policy=None):
+        self.noise_policy = noise_policy
         torch.set_num_threads(8)
         self.processor = AutoProcessor.from_pretrained(cfg.framework.qwenvl.base_vlm,local_files_only=True)
         self.processor.tokenizer.padding_side = 'right'
@@ -175,7 +182,7 @@ class Runtime:
         with torch.autocast('cuda',dtype=torch.bfloat16):
             image_features, deepstack = self.vision(image_patches(self.images))
             context = self.text(image_features,deepstack,self.state,self.history_valid)
-            actions = self.noise
+            actions = self.noise if self.noise_policy is None else self.noise_policy(context)
             for timestep in self.timesteps:
                 actions = self.flow_step(actions,context,timestep)
             return actions
@@ -210,8 +217,9 @@ class Runtime:
         self.images.copy_(torch.as_tensor(images,device='cpu').reshape(self.batch_size*3,320,448,3))
         self.state.copy_(torch.as_tensor(state,device='cpu').reshape(self.batch_size,self.state_frames,47))
         self.history_valid.copy_(torch.as_tensor(history_valid,device='cpu'))
-        if seed is not None:torch.manual_seed(seed)
-        self.noise.copy_(torch.randn((self.batch_size,50,114),device='cuda',dtype=torch.bfloat16))
+        if self.noise_policy is None:
+            if seed is not None:torch.manual_seed(seed)
+            self.noise.copy_(torch.randn((self.batch_size,50,114),device='cuda',dtype=torch.bfloat16))
         if self.graph is None:result = self.forward()
         else:
             self.graph.replay()
