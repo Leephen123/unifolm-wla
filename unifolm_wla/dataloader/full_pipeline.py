@@ -133,7 +133,7 @@ class FullPipelineDataset(Dataset):
                  background_recolor=False, prompt_mode=None,
                  background_recolor_probability=DEFAULT_BACKGROUND_RECOLOR_PROBABILITY,
                  head_camera="front_head", recolor_palettes=None, table_appearance=None,
-                 mpds_feature_map=None, hand_ee_pose_input=False):
+                 mpds_feature_map=None, hand_ee_pose_input=False, missing_mask_policy="error"):
         self.hand_ee_pose_input = bool(hand_ee_pose_input)
         manifest = json.loads(Path(manifest_path).read_text())
         if manifest.get("source_format") != "mpds":
@@ -161,13 +161,17 @@ class FullPipelineDataset(Dataset):
         self.background_recolor_probability = probability if background_recolor else 0.0
         self.prompt_mode = prompt_mode
         self.table_appearance = table_appearance
+        if missing_mask_policy not in ("error", "original"):
+            raise ValueError("missing_mask_policy must be error or original.")
         if table_appearance is not None and self.background_recolor_probability:
             raise ValueError("Choose either background recoloring or table appearance.")
         if self.background_recolor_probability > 0 or table_appearance is not None:
             mask_camera = manifest.get("background_mask_camera", "front_head")
             if mask_camera != head_camera:
                 raise ValueError(f"Mask camera {mask_camera} does not match training head camera {head_camera}.")
-            if any("background_masks_parquet" not in e for e in self.episodes):
+            if any("background_masks_parquet" not in e for e in self.episodes) and (
+                table_appearance is None or missing_mask_policy == "error"
+            ):
                 raise ValueError("background_recolor requires background_masks_parquet for every episode.")
         if self.background_recolor_probability > 0:
             palettes = recolor_palettes if recolor_palettes is not None else resolve_palettes(head_camera)
@@ -219,7 +223,10 @@ class FullPipelineDataset(Dataset):
         probability = self.background_recolor_probability
         mask_row = entry["mask_rows"][row] if "mask_rows" in entry else row
         if self.table_appearance is not None:
-            images[0], appearance = self.table_appearance(images[0], entry, mask_row)
+            if "background_masks_parquet" in entry:
+                images[0], appearance = self.table_appearance(images[0], entry, mask_row)
+            else:
+                appearance = "original"
         elif probability == 1.0 or (probability > 0 and np.random.random() < probability):
             from .background_recolor import recolor_head
             images[0] = recolor_head(images[0], entry["background_masks_parquet"], mask_row,
@@ -340,8 +347,6 @@ class EpochGroupSampler(Sampler):
         indices = torch.cat(selected)
         yield from indices[torch.randperm(len(indices), generator=generator)].tolist()
 
-
-
 def build_full_pipeline_dataloader(cfg, collate_fn=None):
     data = cfg.datasets.vla_data
     dataset_py = data.get("dataset_py", "mpds")
@@ -370,6 +375,8 @@ def build_full_pipeline_dataloader(cfg, collate_fn=None):
         table_appearance=table_appearance,
         mpds_feature_map=mpds_feature_map,
         hand_ee_pose_input=data.get("hand_ee_pose_input", False),
+        missing_mask_policy=data.table_appearance.get("missing_mask_policy", "error")
+        if data.get("table_appearance") is not None else "error",
     )
     sampler = None
     if data.get("epoch_sampling") is not None:
