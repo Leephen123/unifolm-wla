@@ -347,6 +347,70 @@ class EpochGroupSampler(Sampler):
         indices = torch.cat(selected)
         yield from indices[torch.randperm(len(indices), generator=generator)].tolist()
 
+class BatchMixSampler(Sampler):
+    """Mix independently shuffled demonstration/teleop pools in each global batch.
+
+    Accelerate shards consecutive local batches across ranks. Keep the ordinary
+    DataLoader batch_size so each block of world_size local batches is one mix.
+    An epoch covers the full demonstration pool; either pool reshuffles on wrap.
+    """
+
+    def __init__(self, dataset, config, seed, global_batch):
+        self.seed, self.epoch = int(seed), 0
+        self.global_batch = int(global_batch)
+        original_count = Fraction(str(config["original_fraction"])) * self.global_batch
+        if not 0 < original_count < self.global_batch or original_count.denominator != 1:
+            raise ValueError("original_fraction must give an integer count in each global batch, with both sources present.")
+        self.counts = (int(original_count), self.global_batch - int(original_count))
+        self.batch_counts = [self.counts]
+        scope = config["hil_teleop_scope"]
+        if scope not in ("anchor", "full_chunk"):
+            raise ValueError("hil_teleop_scope must be anchor or full_chunk.")
+        row_key = "teleop_anchor_rows" if scope == "anchor" else "teleop_chunk_rows"
+        original, teleop = [], []
+        starts = np.concatenate(([0], dataset.ends[:-1]))
+        for entry, start, end in zip(dataset.episodes, starts, dataset.ends, strict=True):
+            category = Path(entry["train_path"]).parts[0]
+            if category == "fold_the_jeans_HIL":
+                rows = np.asarray(entry[row_key], dtype=np.int64)
+                if len(rows) and (len(np.unique(rows)) != len(rows) or rows.min() < 0 or rows.max() >= end-start):
+                    raise ValueError(f"Invalid {row_key} in {entry['mpds_path']}")
+                teleop.append(torch.as_tensor(rows + int(start)))
+            elif category in ("fold_the_long_jeans", "fold_the_short_jeans"):
+                original.append(torch.arange(int(start), int(end)))
+            else:
+                raise ValueError(f"Unknown batch sampling category: {category}")
+        self.indices = (torch.cat(original) if original else torch.empty(0, dtype=torch.int64),
+                        torch.cat(teleop) if teleop else torch.empty(0, dtype=torch.int64))
+        if any(len(pool) == 0 for pool in self.indices):
+            raise ValueError("batch_sampling requires nonempty demonstration and HIL teleop pools.")
+        self.batches = (len(self.indices[0]) + self.counts[0] - 1) // self.counts[0]
+        self.summary = {name: {"available": len(pool), "per_global_batch": count}
+                        for name, pool, count in zip(("original", "hil_teleop"), self.indices, self.counts)}
+
+    def __len__(self):
+        return self.batches * self.global_batch
+
+    def set_epoch(self, epoch):
+        self.epoch = int(epoch)
+
+    def __iter__(self):
+        generators = [torch.Generator().manual_seed(self.seed + (len(self.indices)+1)*self.epoch + i)
+                      for i in range(len(self.indices)+1)]
+
+        def shuffled_pool(pool, generator):
+            while True:
+                yield from pool[torch.randperm(len(pool), generator=generator)].tolist()
+
+        streams = [shuffled_pool(pool, generator) for pool, generator in zip(self.indices, generators)]
+        for step in range(self.batches):
+            counts = self.batch_counts[step % len(self.batch_counts)]
+            batch = [next(stream) for stream, count in zip(streams, counts) for _ in range(count)]
+            order = torch.randperm(self.global_batch, generator=generators[-1]).tolist()
+            yield from (batch[i] for i in order)
+
+
+
 def build_full_pipeline_dataloader(cfg, collate_fn=None):
     data = cfg.datasets.vla_data
     dataset_py = data.get("dataset_py", "mpds")
@@ -379,7 +443,15 @@ def build_full_pipeline_dataloader(cfg, collate_fn=None):
         if data.get("table_appearance") is not None else "error",
     )
     sampler = None
-    if data.get("epoch_sampling") is not None:
+    if data.get("batch_sampling") is not None:
+        if data.get("epoch_sampling") is not None:
+            raise ValueError("Choose either batch_sampling or epoch_sampling.")
+        global_batch = int(data.per_device_batch_size) * int(cfg.trainer.world_size)
+        sampler = BatchMixSampler(dataset, data.batch_sampling, cfg.seed, global_batch)
+        print("Batch sampling: " + json.dumps({"groups": sampler.summary,
+              "global_batches_per_epoch": sampler.batches,
+              "cycle_global_batch_counts": sampler.batch_counts}), flush=True)
+    elif data.get("epoch_sampling") is not None:
         sampler = EpochGroupSampler(dataset, data.epoch_sampling, cfg.seed)
         global_batch = int(data.per_device_batch_size) * int(cfg.trainer.world_size)
         print("Epoch sampling: " + json.dumps({
