@@ -411,6 +411,36 @@ class BatchMixSampler(Sampler):
 
 
 
+class LongShortMixSampler(BatchMixSampler):
+    """Take equal long/short counts in every global batch, including short mistakes."""
+
+    def __init__(self, dataset, config, seed, global_batch):
+        self.seed, self.epoch, self.global_batch = int(seed), 0, int(global_batch)
+        names = ("original_long", "original_short")
+        fractions = config["source_fractions"]
+        if set(fractions) != set(names) or any(Fraction(str(fractions[n])) != Fraction(1, 2) for n in names):
+            raise ValueError("Long/short batch sampling requires exactly two source fractions of 0.5.")
+        if self.global_batch < 2 or self.global_batch % 2:
+            raise ValueError("Equal long/short batches require a positive even global batch size.")
+        pools = ([], [])
+        starts = np.r_[0, dataset.ends[:-1]]
+        categories = ("fold_the_long_jeans", "fold_the_short_jeans")
+        for entry, start, end in zip(dataset.episodes, starts, dataset.ends, strict=True):
+            category = Path(entry["train_path"]).parts[0]
+            if category not in categories:
+                raise ValueError(f"Long/short batch sampling does not include category: {category}")
+            pools[categories.index(category)].append(torch.arange(int(start), int(end)))
+        self.indices = tuple(torch.cat(p) if p else torch.empty(0, dtype=torch.int64) for p in pools)
+        if any(len(p) == 0 for p in self.indices):
+            raise ValueError("Long/short batch sampling requires both nonempty pools.")
+        count = self.global_batch // 2
+        self.counts = (count, count)
+        self.batch_counts = [self.counts]
+        self.batches = (max(map(len, self.indices)) + count - 1) // count
+        self.summary = {name: {"available": len(pool), "per_global_batch": count}
+                        for name, pool in zip(names, self.indices)}
+
+
 class FourSourceMixSampler(BatchMixSampler):
     """Balance original long/short and mix HIL teleop/model anchors over exact cycles."""
 
@@ -506,7 +536,11 @@ def build_full_pipeline_dataloader(cfg, collate_fn=None):
         if data.get("epoch_sampling") is not None:
             raise ValueError("Choose either batch_sampling or epoch_sampling.")
         global_batch = int(data.per_device_batch_size) * int(cfg.trainer.world_size)
-        sampler_type = FourSourceMixSampler if "source_fractions" in data.batch_sampling else BatchMixSampler
+        if "source_fractions" in data.batch_sampling:
+            sampler_type = (LongShortMixSampler if set(data.batch_sampling.source_fractions) ==
+                            {"original_long", "original_short"} else FourSourceMixSampler)
+        else:
+            sampler_type = BatchMixSampler
         sampler = sampler_type(dataset, data.batch_sampling, cfg.seed, global_batch)
         print("Batch sampling: " + json.dumps({"groups": sampler.summary,
               "global_batches_per_epoch": sampler.batches,
