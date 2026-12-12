@@ -411,6 +411,65 @@ class BatchMixSampler(Sampler):
 
 
 
+class FourSourceMixSampler(BatchMixSampler):
+    """Balance original long/short and mix HIL teleop/model anchors over exact cycles."""
+
+    def __init__(self, dataset, config, seed, global_batch):
+        from math import lcm
+        self.seed, self.epoch, self.global_batch = int(seed), 0, int(global_batch)
+        names = ("original_long", "original_short", "hil_teleop", "hil_model")
+        fractions = config["source_fractions"]
+        if set(fractions) != set(names) or "original_fraction" in config:
+            raise ValueError(f"source_fractions must contain exactly {names}; omit original_fraction.")
+        weights = [Fraction(str(fractions[n])) for n in names]
+        if sum(weights) != 1 or any(w <= 0 for w in weights) or weights[0] != weights[1]:
+            raise ValueError("Source fractions must be positive, sum to 1, and give equal original long/short weights.")
+        scope = config["hil_teleop_scope"]
+        if scope not in ("anchor", "full_chunk"):
+            raise ValueError("hil_teleop_scope must be anchor or full_chunk.")
+        row_key = "teleop_anchor_rows" if scope == "anchor" else "teleop_chunk_rows"
+        pools = [[] for _ in names]
+        starts = np.r_[0, dataset.ends[:-1]]
+        for entry, start, end in zip(dataset.episodes, starts, dataset.ends, strict=True):
+            category = Path(entry["train_path"]).parts[0]
+            if category == "fold_the_jeans_HIL":
+                human = np.asarray(entry[row_key], dtype=np.int64)
+                model = np.ones(int(end-start), dtype=bool)
+                # Use anchor labels, including when teleop supervision uses full chunks.
+                model[np.asarray(entry["teleop_anchor_rows"], dtype=np.int64)] = False
+                pools[2].append(torch.as_tensor(human + int(start)))
+                pools[3].append(torch.as_tensor(np.flatnonzero(model) + int(start)))
+            elif category in ("fold_the_long_jeans", "fold_the_short_jeans"):
+                # All mistake subdirectories belong to the original shorts pool.
+                pools[category == "fold_the_short_jeans"].append(torch.arange(int(start), int(end)))
+            else:
+                raise ValueError(f"Unknown sampling category: {category}")
+        self.indices = tuple(torch.cat(p) if p else torch.empty(0, dtype=torch.int64) for p in pools)
+        if any(len(p) == 0 for p in self.indices):
+            raise ValueError("Four-source sampling requires nonempty original long/short and HIL teleop/model pools.")
+        targets = [w*self.global_batch for w in weights]
+        period = lcm(*(t.denominator for t in targets))
+        remaining_human, remaining_model = (int(targets[i]*period) for i in (2, 3))
+        self.batch_counts = []
+        for step in range(period):
+            pair = round((step+1)*targets[0]) - round(step*targets[0])
+            available = self.global_batch - 2*pair
+            lo, hi = max(0, available-remaining_human), min(available, remaining_model)
+            if lo > hi:
+                raise ValueError("Cannot allocate source fractions with equal long/short counts at this global batch.")
+            model = min(range(lo, hi+1), key=lambda n: (n-targets[3])**2 + (available-n-targets[2])**2)
+            human = available-model
+            self.batch_counts.append((pair, pair, human, model))
+            remaining_human -= human
+            remaining_model -= model
+        assert remaining_human == remaining_model == 0
+        per_cycle = int(targets[0]*period)
+        self.batches = ((max(map(len, self.indices[:2])) + per_cycle-1)//per_cycle)*period
+        self.summary = {n: {"available": len(p), "fraction": float(w),
+                           "average_per_global_batch": float(t)}
+                        for n,p,w,t in zip(names,self.indices,weights,targets)}
+
+
 def build_full_pipeline_dataloader(cfg, collate_fn=None):
     data = cfg.datasets.vla_data
     dataset_py = data.get("dataset_py", "mpds")
@@ -447,7 +506,8 @@ def build_full_pipeline_dataloader(cfg, collate_fn=None):
         if data.get("epoch_sampling") is not None:
             raise ValueError("Choose either batch_sampling or epoch_sampling.")
         global_batch = int(data.per_device_batch_size) * int(cfg.trainer.world_size)
-        sampler = BatchMixSampler(dataset, data.batch_sampling, cfg.seed, global_batch)
+        sampler_type = FourSourceMixSampler if "source_fractions" in data.batch_sampling else BatchMixSampler
+        sampler = sampler_type(dataset, data.batch_sampling, cfg.seed, global_batch)
         print("Batch sampling: " + json.dumps({"groups": sampler.summary,
               "global_batches_per_epoch": sampler.batches,
               "cycle_global_batch_counts": sampler.batch_counts}), flush=True)
