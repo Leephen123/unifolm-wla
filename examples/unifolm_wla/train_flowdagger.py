@@ -2,25 +2,34 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from time import perf_counter
 
 import numpy as np
 import torch
+from torch.optim.lr_scheduler import LambdaLR
 from torch.utils.data import DataLoader, Dataset, Sampler
 
 from unifolm_wla.model.flowdagger import NoisePolicy, invert
 
 
 class BalancedBatches(Sampler):
-    def __init__(self, dataset, batch, seed, start, stop, *, correction_per_batch=None):
+    def __init__(self, dataset, batch, seed, start, stop, *, correction_per_batch=None,
+                 world_size=1, rank=0):
+        global_batch = batch * world_size
         if correction_per_batch is None:
-            if batch % 2:
-                raise ValueError("Equal sampling requires an even per-device batch size")
-            correction_per_batch = batch // 2
-        if not 0 < correction_per_batch < batch:
-            raise ValueError("Both pools must contribute to each training batch")
+            if global_batch % 2:
+                raise ValueError("Equal sampling requires an even global batch size")
+            correction_per_batch = global_batch // 2
+        if not 0 < correction_per_batch < global_batch:
+            raise ValueError("Both pools must contribute to each global training batch")
+        local_correction, remainder = divmod(correction_per_batch, world_size)
+        local_correction += rank < remainder
+        if not 0 < local_correction < batch:
+            raise ValueError("Both pools must contribute to each per-device training batch")
         pools = {"correction": [], "success": []}
         begin = 0
         for episode, end in zip(dataset.episodes, dataset.ends, strict=True):
@@ -29,7 +38,7 @@ class BalancedBatches(Sampler):
         self.pools = [np.asarray(pool) for pool in pools.values()]
         if any(not len(pool) for pool in self.pools):
             raise ValueError("Both FlowDAgger pools must have eligible samples")
-        self.counts = (correction_per_batch, batch - correction_per_batch)
+        self.counts = (local_correction, batch - local_correction)
         self.seed, self.start, self.stop = seed, start, stop
 
     def __iter__(self):
@@ -43,11 +52,21 @@ class BalancedBatches(Sampler):
 
 
 class IndexedDataset(Dataset):
-    def __init__(self, dataset):
+    def __init__(self, dataset, appearance_seed=None):
         self.dataset = dataset
+        self.appearance_seed = appearance_seed
 
     def __getitem__(self, index):
-        return index, self.dataset[index]
+        if self.appearance_seed is None:
+            return index, self.dataset[index]
+        # The cached inverse label must always see the same image for this index.
+        seed = np.random.SeedSequence([self.appearance_seed, int(index)]).generate_state(1)[0]
+        previous = np.random.get_state()
+        try:
+            np.random.seed(seed)
+            return index, self.dataset[index]
+        finally:
+            np.random.set_state(previous)
 
     def __len__(self):
         return len(self.dataset)
@@ -73,6 +92,10 @@ def cache_namespace(cfg):
     digest.update(str((checkpoint.resolve(), stat.st_size, stat.st_mtime_ns)).encode())
     for path in (cfg.datasets.vla_data.manifest_path, cfg.datasets.vla_data.statistics_path):
         digest.update(Path(path).read_bytes())
+    data = cfg.datasets.vla_data
+    if data.get("table_appearance") is not None:
+        digest.update(OmegaConf.to_yaml(data, resolve=True).encode())
+        digest.update(str(cfg.seed).encode())
     digest.update(str(cfg.flowdagger.iterations).encode())
     # Tie the labels to the numeric caches and event selection, including rebuilds.
     manifest = json.loads(Path(cfg.datasets.vla_data.manifest_path).read_text())
@@ -130,7 +153,26 @@ def validate(runtime, validation, step):
     folder = validation.out / str(step)
     folder.mkdir()
     write_json(folder / "metrics.json", dict(step=step, metrics=result, episodes=by_episode))
+    write_json(folder / "checkpoint.json", dict(step=step, metrics=result,
+        checkpoint_path=str(validation.out.parent / "checkpoints" / str(step)),
+        validation={"status": "PASS"}))
+    (folder / "READY").touch()
     return {f"validation/{key}": value for key, value in result.items()}
+
+
+def prune_old_training_state(out, latest_step):
+    for folder in (Path(out) / "checkpoints").iterdir():
+        if not folder.is_dir() or folder.name == str(latest_step):
+            continue
+        model_state = folder / "pytorch_model"
+        if model_state.exists():
+            import shutil
+            shutil.rmtree(model_state)
+        for path in folder.glob("random_states_*.pkl"):
+            path.unlink()
+        for pattern in ("optimizer*.bin", "scheduler*.bin"):
+            for path in folder.glob(pattern):
+                path.unlink()
 
 
 def main():
@@ -145,6 +187,7 @@ def main():
     from safetensors.torch import save_file
     from examples.unifolm_wla.optimized_inference.runtime import Runtime
     from examples.unifolm_wla.optimized_inference.kernels import image_patches
+    from examples.unifolm_wla.checkpoint_retention import prune_checkpoints
     from examples.unifolm_wla.train_full_pipeline import load_base
     from unifolm_wla.dataloader.full_pipeline import FullPipelineDataset
     from unifolm_wla.model.framework.base_framework import build_framework
@@ -156,28 +199,58 @@ def main():
         raise ValueError("inversion_batch_size must divide per_device_batch_size")
     if cfg.validation.enabled and cfg.validation.batch_size != micro_batch:
         raise ValueError("Validation batch size must match inversion_batch_size to share the frozen runtime")
-    accelerator = Accelerator(mixed_precision="no")
+    # BalancedBatches already shards each global update across ranks.
+    accelerator = Accelerator(mixed_precision="no", step_scheduler_with_optimizer=False)
     torch.cuda.set_device(accelerator.local_process_index)
     set_seed(cfg.seed)
     out = Path(cfg.output_dir)
     cache = Path(cfg.flowdagger.cache_dir) / cache_namespace(cfg)
     cache.mkdir(parents=True, exist_ok=True)
+    appearance_config = data.get("table_appearance")
+    appearance = None
+    if appearance_config is not None:
+        from unifolm_wla.dataloader.table_appearance import TableAppearance
+        appearance = TableAppearance(data, data.manifest_path, cfg.seed)
     dataset = FullPipelineDataset(data.manifest_path, data.statistics_path, data.history_frames,
-                                  prompt_mode="full_only", head_camera=data.head_camera)
+                                  prompt_mode="full_only", head_camera=data.head_camera,
+                                  table_appearance=appearance,
+                                  missing_mask_policy=appearance_config.get("missing_mask_policy", "error")
+                                  if appearance_config is not None else "error")
     policy = NoisePolicy(cfg)
     optimizer = torch.optim.AdamW(policy.parameters(), lr=trainer.learning_rate)
-    policy, optimizer = accelerator.prepare(policy, optimizer)
+    warmup_steps = int(trainer.num_warmup_steps)
+    total_steps = int(trainer.max_train_steps)
+    min_lr_ratio = float(trainer.min_learning_rate) / float(trainer.learning_rate)
+
+    def cosine_with_min_lr(completed_steps):
+        # LambdaLR initializes at zero before the first optimizer update.
+        step = min(completed_steps + 1, total_steps)
+        if step <= warmup_steps:
+            return step / warmup_steps
+        progress = (step - warmup_steps) / max(1, total_steps - warmup_steps)
+        return min_lr_ratio + (1 - min_lr_ratio) * (1 + math.cos(math.pi * progress)) / 2
+
+    lr_scheduler = LambdaLR(optimizer, cosine_with_min_lr)
+    policy, optimizer, lr_scheduler = accelerator.prepare(policy, optimizer, lr_scheduler)
     start = 0
     if args.resume is not None:
         progress = json.loads((args.resume / "progress.json").read_text())
         if progress["cache"] != cache.name:
             raise ValueError("The checkpoint uses different FlowDAgger data or inversion settings")
         start = progress["step"]
-        accelerator.load_state(str(args.resume))
+        # Older cosine schedules stored NumPy float64 values in optimizer state.
+        numpy_scalars = [np._core.multiarray.scalar, np.dtype, np.dtypes.Float64DType]
+        with torch.serialization.safe_globals(numpy_scalars):
+            accelerator.load_state(str(args.resume))
+        # Recompute the next LR from actual updates, including pre-fix checkpoints.
+        lr_scheduler.scheduler.last_epoch = start - 1
+        lr_scheduler.step()
     sampler = BalancedBatches(dataset, data.per_device_batch_size, cfg.seed + accelerator.process_index,
                               start, trainer.max_train_steps,
-                              correction_per_batch=cfg.flowdagger.get("correction_per_batch"))
-    loader = DataLoader(IndexedDataset(dataset), batch_sampler=sampler, collate_fn=collate,
+                              correction_per_batch=cfg.flowdagger.get("correction_per_batch"),
+                              world_size=accelerator.num_processes, rank=accelerator.process_index)
+    indexed = IndexedDataset(dataset, appearance_seed=cfg.seed if appearance is not None else None)
+    loader = DataLoader(indexed, batch_sampler=sampler, collate_fn=collate,
                         num_workers=data.num_workers, multiprocessing_context="spawn" if data.num_workers else None)
     source = build_framework(cfg)
     load_base(source, trainer.pretrained_checkpoint)
@@ -200,6 +273,7 @@ def main():
         import wandb
 
         run = wandb.init(project="openpi", name=cfg.run_id, dir=str(out), mode=os.getenv("WANDB_MODE", "offline"))
+    step_started = perf_counter()
     for step, (indices, images, states, valid, actions) in enumerate(loader, start + 1):
         optimizer.zero_grad()
         total_loss = torch.zeros((), device=accelerator.device)
@@ -223,12 +297,22 @@ def main():
             errors.append(error)
             residuals.append(residual)
             misses += missing
+        learning_rate = optimizer.param_groups[0]["lr"]
         optimizer.step()
+        if not accelerator.optimizer_step_was_skipped:
+            lr_scheduler.step()
         if run is not None:
             errors = np.concatenate(errors)
-            run.log(dict(noise_mse=total_loss.item(), reconstruction_rmse=errors.mean(),
-                         max_reconstruction_rmse=errors.max(), inverse_update_rmse=np.concatenate(residuals).mean(),
-                         cache_misses=misses), step=step)
+            noise_mse = total_loss.item()
+            step_seconds = perf_counter() - step_started
+            metrics = dict(noise_mse=noise_mse, reconstruction_rmse=float(errors.mean()),
+                           max_reconstruction_rmse=float(errors.max()),
+                           inverse_update_rmse=float(np.concatenate(residuals).mean()),
+                           cache_misses=misses, learning_rate=learning_rate,
+                           step_seconds=step_seconds,
+                           samples_per_second=len(indices) * accelerator.num_processes / step_seconds)
+            print(json.dumps(dict(step=step, **metrics)), flush=True)
+            run.log(metrics, step=step)
         if step % trainer.save_interval == 0 or step == trainer.max_train_steps:
             folder = out / "checkpoints" / str(step)
             accelerator.save_state(str(folder), safe_serialization=True)
@@ -236,11 +320,18 @@ def main():
                 save_file({k: v.detach().cpu() for k, v in bare.state_dict().items()}, str(folder / "noise_policy.safetensors"))
                 (folder / "progress.json").write_text(json.dumps(dict(step=step, cache=cache.name,
                     base=trainer.pretrained_checkpoint, statistics=data.statistics_path)))
+                (folder / "COMPLETE").touch()
+                prune_old_training_state(out, step)
             accelerator.wait_for_everyone()
         if cfg.validation.enabled and (step % cfg.validation.interval == 0 or step == trainer.max_train_steps):
             if validation is not None:
-                run.log(validate(runtime, validation, step), step=step)
+                validation_metrics = validate(runtime, validation, step)
+                print(json.dumps(dict(step=step, **validation_metrics)), flush=True)
+                run.log(validation_metrics, step=step)
+            if accelerator.is_main_process:
+                prune_checkpoints(out, top_k=int(cfg.checkpoint_retention.top_k))
             accelerator.wait_for_everyone()
+        step_started = perf_counter()
     if validation is not None:
         validation.close()
     if run is not None:

@@ -8,7 +8,7 @@ METRICS = ('root_delta_rmse_m', 'body_xyz_rmse_cm', 'hand_rmse',
 TASKS = ('full_pipeline',)
 
 
-def select_top_checkpoints(results):
+def select_top_checkpoints(results, top_k=20):
     rankings, keep = {}, set()
     for task in TASKS:
         scores = {step: [] for step in results}
@@ -27,12 +27,12 @@ def select_top_checkpoints(results):
                 pos = end
         scores = {step: sum(values) / len(METRICS) for step, values in scores.items()}
         ordered = sorted(scores, key=lambda step: (-scores[step], step))
-        rankings[task] = {'overall': ordered[:20], 'scores': scores}
-        keep.update(ordered[:20])
+        rankings[task] = {'overall': ordered[:top_k], 'scores': scores}
+        keep.update(ordered[:top_k])
     return keep, rankings
 
 
-def prune_checkpoints(out):
+def prune_checkpoints(out, top_k=20):
     out = Path(out).resolve()
     checkpoints = {int(p.name.removeprefix('step_')): p for p in (out / 'checkpoints').iterdir()
                    if (p / 'COMPLETE').is_file()}
@@ -44,7 +44,7 @@ def prune_checkpoints(out):
         step = int(ready.parent.name)
         results[step] = {task: json.loads((out / 'validation-optimized' / str(step) / 'checkpoint.json').read_text())['metrics']
                          for task in TASKS}
-    keep, rankings = select_top_checkpoints(results)
+    keep, rankings = select_top_checkpoints(results, top_k=top_k)
     keep.add(max(checkpoints))
     # Pending evaluations retain their checkpoint until evaluation completes.
     keep.update(set(checkpoints) - set(results))
@@ -54,7 +54,7 @@ def prune_checkpoints(out):
             assert path.resolve().parent == out / 'checkpoints'
             shutil.rmtree(path)
             removed.append(step)
-    record = {'policy': 'metric_percentile_mean_top20_plus_latest', 'top_k': 20,
+    record = {'policy': f'metric_percentile_mean_top{top_k}_plus_latest', 'top_k': top_k,
               'rankings': rankings, 'retained': sorted(keep), 'removed_now': removed,
               'latest_recovery': max(checkpoints)}
     tmp = out / 'checkpoint-retention.json.tmp'

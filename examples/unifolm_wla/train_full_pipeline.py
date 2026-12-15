@@ -242,7 +242,7 @@ def main():
                 f.write(json.dumps(result) + "\n")
             if run:
                 run.log(result)
-            prune_checkpoints(out)
+            prune_checkpoints(out, top_k=int(cfg.get("checkpoint_retention", {}).get("top_k", 20)))
 
     max_steps = args.smoke_steps or cfg.trainer.max_train_steps
     records = []
