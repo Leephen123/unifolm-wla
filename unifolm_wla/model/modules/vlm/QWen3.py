@@ -8,6 +8,15 @@ from unifolm_wla.model.modules.projector.robot_state import (
     RobotStateProjector,
     load_robot_state_projector_state_dict,
 )
+from unifolm_wla.model.modules.vlm.prope import (
+    PropeTableCache,
+    install_prope,
+    parse_prope_config,
+)
+from unifolm_wla.model.modules.vlm.root_ray import (
+    RootRayResidualEncoder,
+    parse_root_ray_config,
+)
 from transformers import AutoConfig, AutoProcessor, Qwen3VLForConditionalGeneration
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
@@ -110,6 +119,35 @@ class _QWen3_VL_Interface(nn.Module):
         # alin qwen3 with qwen2.5
         self.model.config.hidden_size = self.model.config.text_config.hidden_size
 
+        # Install PRoPE language-attention adapter when enabled (no-op when disabled).
+        self.prope_config = parse_prope_config(config)
+        self._prope_table_cache = PropeTableCache()
+        self._prope_enabled = install_prope(self.model, config)
+
+        # Attach dynamic pelvis-frame Root-Ray residual encoder when enabled.
+        self.root_ray_config = parse_root_ray_config(config)
+        if self.root_ray_config["enabled"]:
+            embeddings = self.model.get_input_embeddings()
+            vl_hidden = int(self.model.config.text_config.hidden_size)
+            encoder = RootRayResidualEncoder(
+                calibration_path=self.root_ray_config["calibration_path"],
+                vl_hidden_dim=vl_hidden,
+                num_frequencies=self.root_ray_config["num_frequencies"],
+                hidden_dim=self.root_ray_config["hidden_dim"],
+                zero_init=self.root_ray_config["zero_init"],
+                head_role=self.root_ray_config["head_role"],
+            )
+            encoder.to(device=embeddings.weight.device, dtype=embeddings.weight.dtype)
+            encoder.assert_fp32_geometry_buffers()
+            self.model.root_ray_encoder = encoder
+            logger.info(
+                f"[QWen3] attached root_ray_encoder (cal={encoder.calibration_id}, "
+                f"freqs={encoder.num_frequencies}, hidden={encoder.hidden_dim}, vl_dim={vl_hidden}, "
+                f"params={sum(p.numel() for p in encoder.parameters())})"
+            )
+        else:
+            self.model.root_ray_encoder = None
+
         # Cache the token length of the assistant role header
         # (`<|im_start|>assistant\n`) so labels can skip it — standard SFT
         # convention (TRL / Qwen / LLaMA-Factory): the deterministic chat
@@ -164,34 +202,70 @@ class _QWen3_VL_Interface(nn.Module):
     def forward(
         self,
         robot_states: Optional[torch.Tensor] = None,
+        root_ray_T: Optional[torch.Tensor] = None,
+        root_ray_valid: Optional[torch.Tensor] = None,
+        root_ray_head_token_starts: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> CausalLMOutputWithPast:
         """
         Forward pass delegating to underlying Qwen3-VL backbone.
 
-        When `robot_states` (B, input_dim) is provided and a robot_state_projector
-        is attached, the projected state is scattered onto the `<|robot_state|>`
-        token embedding via a temporary forward hook on the input-embedding layer.
-
-        Crucially `input_ids` is kept intact (NOT replaced by `inputs_embeds`).
-        Qwen3VL's `get_placeholder_mask` then locates image/video tokens by TOKEN
-        ID (`input_ids == image_token_id`). Dropping `input_ids` would force its
-        embedding-comparison branch (`inputs_embeds == embed(image_token_id)`),
-        which over-counts whenever another special token's embedding collides with
-        the image-pad embedding — raising "Image features and image tokens do not
-        match". Keeping `input_ids` also lets M-RoPE be computed normally.
+        Preserves `input_ids`, M-RoPE, DeepStack, and `robot_state_projector`.
+        When `root_ray_encoder` is attached, injects dynamic pelvis-frame ray
+        residuals immediately after the main `visual.merger` via a single-call
+        forward hook (non-inplace `index_add`).
         """
-        if robot_states is not None and getattr(self.model, "robot_state_projector", None) is not None:
-            handle = self.model.get_input_embeddings().register_forward_hook(
-                self._make_robot_state_hook(robot_states)
+        handles = []
+        root_ray_calls = [0]
+        encoder = getattr(self.model, "root_ray_encoder", None)
+        if encoder is not None:
+            if root_ray_T is None or root_ray_valid is None or root_ray_head_token_starts is None:
+                raise ValueError(
+                    "framework.root_ray.enabled=True requires explicit root_ray_T, "
+                    "root_ray_valid, and root_ray_head_token_starts on every forward pass."
+                )
+            visual_merger = self.model.model.visual.merger
+            handles.append(
+                visual_merger.register_forward_hook(
+                    self._make_root_ray_merger_hook(
+                        encoder, root_ray_T, root_ray_valid, root_ray_head_token_starts, root_ray_calls
+                    )
+                )
             )
-            try:
-                with torch.autocast("cuda", dtype=torch.bfloat16):
-                    return self.model(**kwargs)
-            finally:
-                handle.remove()
-        with torch.autocast("cuda", dtype=torch.bfloat16):
-            return self.model(**kwargs)
+        if robot_states is not None and getattr(self.model, "robot_state_projector", None) is not None:
+            handles.append(
+                self.model.get_input_embeddings().register_forward_hook(
+                    self._make_robot_state_hook(robot_states)
+                )
+            )
+        try:
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                out = self.model(**kwargs)
+        finally:
+            for h in handles:
+                h.remove()
+        if encoder is not None and root_ray_calls[0] != 1:
+            raise RuntimeError(
+                f"Expected main visual.merger hook to fire exactly once per forward, fired {root_ray_calls[0]} times."
+            )
+        return out
+
+    @staticmethod
+    def _make_root_ray_merger_hook(
+        encoder: RootRayResidualEncoder,
+        root_ray_T: torch.Tensor,
+        root_ray_valid: torch.Tensor,
+        root_ray_head_token_starts: torch.Tensor,
+        call_counter: list[int],
+    ):
+        def hook(_module, _args, output):
+            call_counter[0] += 1
+            if call_counter[0] > 1:
+                raise RuntimeError("Root-ray hook unexpectedly invoked more than once on main visual.merger")
+            return encoder.inject_merged_features(
+                output, root_ray_T, root_ray_valid, root_ray_head_token_starts
+            )
+        return hook
 
     def _make_robot_state_hook(self, robot_states: torch.Tensor):
         """Forward hook that scatters the projected robot state onto the

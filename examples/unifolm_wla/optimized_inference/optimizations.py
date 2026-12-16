@@ -6,13 +6,24 @@ from transformers.models.qwen3_vl.modeling_qwen3_vl import apply_rotary_pos_emb
 from transformers.integrations.sdpa_attention import sdpa_attention_forward
 
 def attention(self,hidden_states,position_embeddings,attention_mask,past_key_values=None,**kwargs):
+ prope_g=kwargs.pop('prope_g',None)
+ prope_g_inv=kwargs.pop('prope_g_inv',None)
+ prope_geo_dim=kwargs.pop('prope_geo_dim',None)
  shape=(*hidden_states.shape[:-1],-1,self.head_dim)
  q,k,v=self.qkv(hidden_states).split(self.qkv_sizes,dim=-1)
  q=self.q_norm(q.reshape(shape)).transpose(1,2)
  k=self.k_norm(k.reshape(shape)).transpose(1,2)
  v=v.reshape(shape).transpose(1,2)
  q,k=apply_rotary_pos_emb(q,k,*position_embeddings)
+ if prope_g is not None:
+  from unifolm_wla.model.modules.vlm.prope import DEFAULT_GEO_DIM, transform as prope_transform
+  dim=int(prope_geo_dim) if prope_geo_dim is not None else int(getattr(self,'_prope_geo_dim',DEFAULT_GEO_DIM))
+  q=prope_transform(q,prope_g.transpose(-1,-2),dim=dim)
+  k=prope_transform(k,prope_g_inv,dim=dim)
+  v=prope_transform(v,prope_g_inv,dim=dim)
  y,_=sdpa_attention_forward(self,q,k,v,attention_mask,dropout=0.,scaling=self.scaling,**kwargs)
+ if prope_g is not None:
+  y=prope_transform(y.transpose(1,2),prope_g,dim=dim).transpose(1,2)
  return self.o_proj(y.reshape(*hidden_states.shape[:-1],-1)),None
 
 def mlp(self,x):

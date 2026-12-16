@@ -180,15 +180,16 @@ def _inspect_direct_worker(job: tuple[str, str, dict | None]) -> dict:
     return inspect_mpds_episode(path, head_camera=head_camera, feature_map=feature_map)
 
 
-def _inspect_delta_yaw_worker(job: tuple[str, str, str, dict | None, str]) -> dict:
+def _inspect_delta_yaw_worker(job: tuple[str, str, str, dict | None, str, str | None]) -> dict:
     from unifolm_wla.dataloader.mpds_backend import inspect_delta_yaw_mpds_episode
-    mpds_path, json_path, head_camera, feature_map, cache_npz_path = job
+    mpds_path, json_path, head_camera, feature_map, cache_npz_path, v2_extrinsics_path = job
     return inspect_delta_yaw_mpds_episode(
         mpds_path,
         json_path,
         head_camera=head_camera,
         feature_map=feature_map,
         cache_npz_path=cache_npz_path,
+        v2_extrinsics_path=v2_extrinsics_path,
     )
 
 
@@ -209,6 +210,10 @@ def prepare_mpds(
     mode: str = "auto",
     delta_yaw_root: Path | None = None,
     cache_dir: Path | None = None,
+    camera_layout: str | None = None,
+    calibration_id: str | None = None,
+    time_anchor_camera: str | None = None,
+    inventory_path: Path | None = None,
 ) -> tuple[dict, dict, dict, dict | None]:
     from unifolm_wla.dataloader.full_pipeline import pack_state, pad_resize
     from unifolm_wla.dataloader.mpds_backend import clear_mpds_caches, read_mpds_sample
@@ -216,14 +221,56 @@ def prepare_mpds(
     if mode not in ("auto", "delta_yaw_v2", "direct"):
         raise ValueError(f"Unsupported mode: {mode!r}")
 
-    ds_groups = discover_mpds_files(mpds_root)
+    inv_records_by_mpds: dict[Path, dict[str, Any]] = {}
+    inv_sha256: str | None = None
+    inv_expected_by_ds: dict[str, int] = defaultdict(int)
+    inv_eligible_by_ds: dict[str, int] = defaultdict(int)
+    if inventory_path is not None:
+        inv_p = Path(inventory_path).resolve(strict=True)
+        inv_raw = inv_p.read_bytes()
+        inv_sha256 = hashlib.sha256(inv_raw).hexdigest()
+        inv_rows = [json.loads(line) for line in inv_raw.decode("utf-8").splitlines() if line.strip()]
+        ds_groups_tmp: dict[str, list[tuple[int, Path]]] = defaultdict(list)
+        seen_phys: set[Path] = set()
+        seen_ds_ep: set[tuple[str, int]] = set()
+        for rec in inv_rows:
+            ds_canon = str(Path(rec["canonical_dataset"]).resolve(strict=True))
+            inv_expected_by_ds[ds_canon] += 1
+            if rec.get("eligible") is not True:
+                continue
+            inv_eligible_by_ds[ds_canon] += 1
+            mp_p = Path(rec["mpds_path"]).resolve(strict=True)
+            ds_path_obj = Path(ds_canon)
+            if ds_path_obj not in mp_p.parents:
+                raise ValueError(f"Inventory mpds_path {mp_p} is outside canonical dataset {ds_canon}")
+            if mp_p in seen_phys:
+                raise ValueError(f"Duplicate physical mpds_path in inventory: {mp_p}")
+            seen_phys.add(mp_p)
+            ep_idx = int(rec["episode_index"])
+            if (ds_canon, ep_idx) in seen_ds_ep:
+                raise ValueError(f"Duplicate (dataset, episode_index) in inventory: {(ds_canon, ep_idx)}")
+            seen_ds_ep.add((ds_canon, ep_idx))
+            inv_records_by_mpds[mp_p] = rec
+            ds_groups_tmp[ds_canon].append((ep_idx, mp_p))
+        if not ds_groups_tmp:
+            raise ValueError(f"Explicit --inventory has zero eligible episodes: {inv_p}")
+        ds_groups = {
+            ds_k: [mp_p for _, mp_p in sorted(items, key=lambda x: x[0])]
+            for ds_k, items in sorted(ds_groups_tmp.items())
+        }
+        paired_jsons: dict[Path, Path | None] = {
+            mp_p: Path(rec["delta_yaw_json"]).resolve(strict=True)
+            for mp_p, rec in inv_records_by_mpds.items()
+        }
+    else:
+        ds_groups = discover_mpds_files(mpds_root)
 
-    # Resolve workflow mode: auto-detect delta_yaw_v2 whenever any paired 6D JSON exists
-    paired_jsons: dict[Path, Path | None] = {
-        f: find_delta_yaw_json(f, mpds_root, delta_yaw_root=delta_yaw_root)
-        for files in ds_groups.values()
-        for f in files
-    }
+        # Resolve workflow mode: auto-detect delta_yaw_v2 whenever any paired 6D JSON exists
+        paired_jsons = {
+            f: find_delta_yaw_json(f, mpds_root, delta_yaw_root=delta_yaw_root)
+            for files in ds_groups.values()
+            for f in files
+        }
     has_any_delta_yaw = any(v is not None for v in paired_jsons.values())
     if mode == "auto":
         resolved_mode = "delta_yaw_v2" if (has_any_delta_yaw or delta_yaw_root is not None) else "direct"
@@ -262,21 +309,28 @@ def prepare_mpds(
     total_candidates = total_action_rejected = 0
     inferred_prompt = prompt
 
+    geo_valid_total = 0
+    geo_invalid_total = 0
+    empty_anchor_episodes: list[dict[str, Any]] = []
+    per_dataset_retention: dict[str, dict[str, Any]] = {}
+
     for ds_dir, files in ds_groups.items():
         if resolved_mode == "delta_yaw_v2":
-            paired_files: list[tuple[int, Path, Path]] = []
+            paired_files: list[tuple[int, Path, Path, str | None]] = []
             for idx_in_ds, f in enumerate(files):
                 jp = paired_jsons[f]
                 if jp is None:
                     skipped_without_json += 1
                     continue
-                eid = parse_episode_index(f, idx_in_ds)
-                paired_files.append((eid, f, jp))
+                inv_rec = inv_records_by_mpds.get(f)
+                eid = int(inv_rec["episode_index"]) if inv_rec is not None else parse_episode_index(f, idx_in_ds)
+                v2_p = str(Path(inv_rec["v2_extrinsics_path"]).resolve(strict=True)) if (inv_rec is not None and inv_rec.get("v2_extrinsics_path")) else None
+                paired_files.append((eid, f, jp, v2_p))
             if not paired_files:
                 continue
             jobs = [
-                (str(f), str(jp), head_camera, feature_map, str(_cache_npz_path(cache_dir, ds_dir, f, eid)))
-                for eid, f, jp in paired_files
+                (str(f), str(jp), head_camera, feature_map, str(_cache_npz_path(cache_dir, ds_dir, f, eid)), v2_p)
+                for eid, f, jp, v2_p in paired_files
             ]
             if workers <= 1 or len(jobs) == 1:
                 inspected = [_inspect_delta_yaw_worker(j) for j in jobs]
@@ -287,7 +341,7 @@ def prepare_mpds(
                     for fut in as_completed(futs):
                         results[futs[fut]] = fut.result()
                     inspected = results
-            ep_items = [(eid, f, info) for (eid, f, _), info in zip(paired_files, inspected, strict=True)]
+            ep_items = [(eid, f, info) for (eid, f, _, _), info in zip(paired_files, inspected, strict=True)]
         else:
             jobs = [(str(f), head_camera, feature_map) for f in files]
             if workers <= 1 or len(jobs) == 1:
@@ -315,6 +369,12 @@ def prepare_mpds(
                 total_action_rejected += fs["action_rejected"]
                 if not info["valid_rows"]:
                     skipped_empty_anchors += 1
+                    empty_anchor_episodes.append({
+                        "dataset": ds_dir,
+                        "episode_index": eid,
+                        "mpds_path": info["path"],
+                        "reason": "no_valid_anchor",
+                    })
                     continue
 
             if inferred_prompt is None and info["prompt"]:
@@ -341,11 +401,32 @@ def prepare_mpds(
                 "episode_index": eid,
                 "valid_rows": info["valid_rows"],
             }
+            if camera_layout is not None:
+                entry["camera_layout"] = camera_layout
+            if calibration_id is not None:
+                entry["calibration_id"] = calibration_id
+            if time_anchor_camera is not None:
+                entry["time_anchor_camera"] = time_anchor_camera
             if resolved_mode == "delta_yaw_v2":
                 entry["mpds_body_cache"] = info["body_cache"]
                 entry["delta_yaw_json"] = info["delta_yaw_json"]
                 entry["head_video_frames"] = info["head_video_frames"]
                 entry["head_frame_indices"] = info["head_frame_indices"]
+                inv_rec = inv_records_by_mpds.get(fpath)
+                if inv_rec is not None:
+                    entry["task_prompt"] = str(inv_rec["task_prompt"])
+                    entry["task_group"] = str(inv_rec["task_group"])
+                    if inv_rec.get("root_sn") is not None:
+                        entry["root_sn"] = str(inv_rec["root_sn"])
+                geo_sum = info.get("geometry_summary")
+                if geo_sum is not None:
+                    entry["v2_extrinsics_path"] = geo_sum["v2_extrinsics_path"]
+                    entry["calibration_id"] = geo_sum["calibration_id"]
+                    entry["geometry_valid_anchors"] = geo_sum["valid_anchors"]
+                    entry["geometry_invalid_anchors"] = geo_sum["invalid_anchors"]
+                    entry["head_camera_key"] = geo_sum["head_camera_key"]
+                    geo_valid_total += int(geo_sum["valid_anchors"])
+                    geo_invalid_total += int(geo_sum["invalid_anchors"])
             else:
                 entry["row_timestamps"] = info["row_timestamps"]
 
@@ -383,6 +464,15 @@ def prepare_mpds(
             "mean": mean,
             "variance": np.maximum(total2 / samples - mean ** 2, 0.0),
         })
+        ds_entries = [e for e in entries if e["dataset"] == ds_dir]
+        per_dataset_retention[ds_dir] = {
+            "expected_episodes": inv_expected_by_ds.get(ds_dir, len(files)),
+            "eligible_episodes": inv_eligible_by_ds.get(ds_dir, len(files)),
+            "retained_episodes": ds_retained_eps,
+            "valid_anchors": sum(len(e["valid_rows"]) for e in ds_entries),
+            "geometry_valid_anchors": sum(int(e.get("geometry_valid_anchors", 0)) for e in ds_entries),
+            "geometry_invalid_anchors": sum(int(e.get("geometry_invalid_anchors", 0)) for e in ds_entries),
+        }
         print(
             f"Prepared MPDS ({resolved_mode}) {Path(ds_dir).name}: "
             f"{ds_retained_eps} episodes, {all_valid} cumulative valid anchors",
@@ -467,8 +557,14 @@ def prepare_mpds(
         acceptance.update({
             "skipped_without_delta_yaw_json": skipped_without_json,
             "skipped_empty_anchors": skipped_empty_anchors,
+            "empty_anchor_episodes": empty_anchor_episodes,
             "freeze_v2_candidates": total_candidates,
             "freeze_v2_action_rejected": total_action_rejected,
+            "geometry_valid_anchors": geo_valid_total,
+            "geometry_invalid_anchors": geo_invalid_total,
+            "inventory_path": str(inventory_path.resolve()) if inventory_path is not None else None,
+            "inventory_sha256": inv_sha256,
+            "per_dataset_retention": per_dataset_retention,
         })
 
     masked_manifest = None
@@ -490,6 +586,7 @@ def main() -> None:
     parser.add_argument("--prompt", default=None, help="Fallback task prompt (optional if task/prompt exists in data).")
     parser.add_argument("--head-camera", choices=("front_head", "fov_head"), default="front_head")
     parser.add_argument("--feature-map", default=None, help="Optional JSON dict mapping WLA roles to custom MPDS feature keys.")
+    parser.add_argument("--inventory", type=Path, default=None, help="Optional explicit inventory JSONL whitelist.")
     parser.add_argument("--mask-index", type=Path, default=None, help="Optional SAM 3.1 mask_index.json to attach masks.")
     parser.add_argument("--workers", type=int, default=4)
     args = parser.parse_args()
@@ -511,6 +608,7 @@ def main() -> None:
             mode=args.mode,
             delta_yaw_root=args.delta_yaw_root.expanduser().resolve(strict=True) if args.delta_yaw_root else None,
             cache_dir=output / "body",
+            inventory_path=args.inventory.expanduser().resolve(strict=True) if args.inventory else None,
         )
         # Remove empty body/ dir in direct mode
         body_dir = output / "body"

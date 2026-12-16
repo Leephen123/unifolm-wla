@@ -313,14 +313,21 @@ class MMDiTFlowmatchingActionHead(nn.Module):
         action_mask: torch.Tensor = None,
         encoder_attention_mask=None,
         body_type_ids: torch.Tensor = None,
+        initial_noise: torch.Tensor = None,
     ) -> torch.Tensor:
         batch_size = vl_embs.shape[0]
         device = vl_embs.device
-        actions = torch.randn(
-            size=(batch_size, self.action_horizon, self.action_output_dim),
-            dtype=vl_embs.dtype,
-            device=device,
-        )
+        if initial_noise is not None:
+            actions = initial_noise.to(device=device, dtype=vl_embs.dtype).clone()
+            expected_shape = (batch_size, self.action_horizon, self.action_output_dim)
+            if tuple(actions.shape) != expected_shape:
+                raise ValueError(f"Expected initial_noise shape {expected_shape}, got {tuple(actions.shape)}")
+        else:
+            actions = torch.randn(
+                size=(batch_size, self.action_horizon, self.action_output_dim),
+                dtype=vl_embs.dtype,
+                device=device,
+            )
 
         mask_part = None
         if action_mask is not None:

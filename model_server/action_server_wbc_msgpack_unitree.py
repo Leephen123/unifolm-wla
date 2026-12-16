@@ -74,8 +74,14 @@ sys.path.insert(0, os.path.dirname(__file__))
 from tools import msgpack_numpy  # noqa: E402
 from tools.debug_saver import StepDebugSaver  # noqa: E402
 from unifolm_wla_action_adapter import (  # noqa: E402
+    OnlineRootRayPoseResolver,
+    SessionStateHistoryBuffer,
+    WBC_IMAGE_KEY_ROLE_PAIRS,
     WBC_IMAGE_ROLES,
+    assemble_raw_state47,
     build_unitree_fullbody_action_mask,
+    decode_action114,
+    pad_resize_rgb_array,
     _compose_ee9,
     _rot6d_to_matrix,
 )
@@ -91,12 +97,9 @@ from unifolm_wla.model.framework.share_tools import read_mode_config  # noqa: E4
 
 DEVICE = torch.device("cuda:0") if torch.cuda.is_available() else torch.device("cpu")
 
-# Client obs keys -> image role order (matches WBC_IMAGE_ROLES).
-_IMAGE_KEYS = [
-    "observation.images.cam_left_high",
-    "observation.images.cam_left_wrist",
-    "observation.images.cam_right_wrist",
-]
+# Client obs keys -> explicit role pairing (supports optional right head camera).
+_IMAGE_KEY_ROLES = list(WBC_IMAGE_KEY_ROLE_PAIRS)
+_IMAGE_KEYS = [k for k, _ in _IMAGE_KEY_ROLES]
 
 # The obs / action contract advertised to the client via metadata["data_keys"].
 _DATA_KEYS = [
@@ -186,6 +189,22 @@ class ActionServerWBCMsgpack:
         self._img_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="imgdecode")
 
         self._debug_saver = StepDebugSaver(args.debug_save_dir)
+        self._history_buffer = SessionStateHistoryBuffer(history_frames=50, step_sec=0.1)
+        self._root_ray_resolver = None
+        rr_cfg = getattr(getattr(self.model, "qwen_vl_interface", None), "root_ray_config", None)
+        if rr_cfg and rr_cfg.get("enabled", False):
+            self._root_ray_resolver = OnlineRootRayPoseResolver(
+                rr_cfg["calibration_path"],
+                default_robot_sn=getattr(args, "robot_sn", None),
+                max_sync_gap_ms=float(getattr(args, "root_ray_max_sync_gap_ms", 50.0)),
+                head_role=str(rr_cfg.get("head_role", "head_left")),
+            )
+            logging.info(
+                "Enabled OnlineRootRayPoseResolver (cal=%s, default_sn=%s, max_gap_ms=%.1f)",
+                self._root_ray_resolver.calibration_id,
+                self._root_ray_resolver.default_robot_sn,
+                self._root_ray_resolver.max_sync_gap_ms,
+            )
 
     @property
     def metadata(self) -> Dict[str, Any]:
@@ -243,47 +262,105 @@ class ActionServerWBCMsgpack:
 
         return state, mask
 
-    def _decode_one_image(self, key_obs: Tuple[str, dict]) -> Optional[np.ndarray]:
-        """Client obs[key] -> (H,W,3) uint8 RGB, resized to self._image_size. Runs on
-        the image thread pool; cv2 releases the GIL for resize/cvtColor."""
-        key, obs = key_obs
-        if key not in obs:
+    def _decode_one_image(self, key_role_obs: Tuple[str, str, dict]) -> Optional[Tuple[str, np.ndarray]]:
+        """Client obs[key] -> (role, (H,W,3) uint8 RGB), pad-resized consistently with training."""
+        key, role, obs = key_role_obs
+        if key not in obs or obs[key] is None:
             return None
         img = _last_frame(obs[key])            # (H,W,3) uint8 BGR (OpenCV)
+        rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
         if self._image_size is not None:
             target_h, target_w = self._image_size
-            if img.shape[0] != target_h or img.shape[1] != target_w:
-                img = cv2.resize(img, (target_w, target_h), interpolation=cv2.INTER_LINEAR)  # cv2: (W,H)
-        return cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+            if rgb.shape[0] != target_h or rgb.shape[1] != target_w:
+                rgb = pad_resize_rgb_array(rgb, target_size_wh=(target_w, target_h))
+        return role, rgb
 
     def _build_example(self, obs: dict) -> dict:
+        from unifolm_wla.model.modules.vlm.prope import default_camera_ids_for_roles
+
         unnorm_key = self._resolve_unnorm_key(obs)
 
-        images = [img for img in self._img_pool.map(self._decode_one_image, ((k, obs) for k in _IMAGE_KEYS))
-                  if img is not None]
+        decoded = [
+            item
+            for item in self._img_pool.map(
+                self._decode_one_image, ((k, role, obs) for k, role in _IMAGE_KEY_ROLES)
+            )
+            if item is not None
+        ]
+        image_roles = [role for role, _ in decoded]
+        images = [img for _, img in decoded]
+        camera_ids = default_camera_ids_for_roles(image_roles)
 
-        state_unnorm, state_mask = self._build_state_unnorm(obs)
         norm = self._norm_arrays[unnorm_key]
-        state_norm = (state_unnorm - norm["state_offset"]) / (norm["state_scale"] + 1e-8)
-
+        is_full_47x114 = (len(norm["state_offset"]) == 47 and len(norm["action_offset"]) == 114)
         instruction = obs.get("instruction") or obs.get("task") or self.instruction
 
-        example = {
-            "image": images,
-            "image_roles": WBC_IMAGE_ROLES[: len(images)],
-            "lang": instruction,
-            "action_mask": self._action_mask,
-            "state": state_norm.astype(np.float32),
-            "state_mask": state_mask,
-            "arm_type": "dual_with_legs",
-            "robot_type": "unitree",
-        }
+        if is_full_47x114:
+            raw_state47 = assemble_raw_state47(obs)
+            obs_ts_s = float(obs.get("head_image_timestamp_ns") or obs.get("timestamp_ns") or (time.time() * 1e9)) * 1e-9
+            packed = self._history_buffer.build_standard_inputs(
+                obs_ts_s, raw_state47, norm["state_offset"], norm["state_scale"]
+            )
+            state_unnorm = raw_state47
+            example = {
+                "image": images,
+                "image_roles": image_roles,
+                "camera_ids": camera_ids,
+                "calibration_id": obs.get("calibration_id", "legacy-rgb-root-v2"),
+                "lang": instruction,
+                "action_mask": np.ones(114, dtype=bool),
+                "state": packed["state"],
+                "state_mask": packed["state_mask"],
+                "state_history": packed["state_history"],
+                "state_history_mask": packed["state_history_mask"],
+                "arm_type": "dual_with_legs",
+                "robot_type": "unitree",
+            }
+        else:
+            if len(norm["state_offset"]) != STATE_DIM:
+                raise ValueError(
+                    f"State stats dim {len(norm['state_offset'])} does not match legacy STATE_DIM={STATE_DIM}; "
+                    "refusing to broadcast mismatched statistics."
+                )
+            state_unnorm, state_mask = self._build_state_unnorm(obs)
+            state_norm = (state_unnorm - norm["state_offset"]) / (norm["state_scale"] + 1e-8)
+            example = {
+                "image": images,
+                "image_roles": image_roles,
+                "camera_ids": camera_ids,
+                "calibration_id": obs.get("calibration_id", "legacy_A"),
+                "lang": instruction,
+                "action_mask": self._action_mask,
+                "state": state_norm.astype(np.float32),
+                "state_mask": state_mask,
+                "arm_type": "dual_with_legs",
+                "robot_type": "unitree",
+            }
+        if self._root_ray_resolver is not None:
+            T_rr, g_ok, g_reason = self._root_ray_resolver.resolve(obs, image_roles)
+            example["T_root_from_rgb"] = T_rr
+            example["geometry_valid"] = np.bool_(g_ok)
+            if self._root_ray_resolver.head_role in image_roles:
+                example["root_ray_head_index"] = image_roles.index(self._root_ray_resolver.head_role)
+            if not g_ok:
+                if self._root_ray_resolver.consecutive_disabled >= self._root_ray_resolver.consecutive_disable_alarm:
+                    logging.error(
+                        "ALARM: Root-Ray geometry consecutively disabled for %d frames (latest=%s); stats=%s",
+                        self._root_ray_resolver.consecutive_disabled, g_reason, dict(self._root_ray_resolver.stats),
+                    )
+                elif self._root_ray_resolver.stats["total"] <= 5 or self._root_ray_resolver.stats["total"] % 100 == 0:
+                    logging.warning(
+                        "Root-Ray geometry disabled for frame (%s); stats=%s",
+                        g_reason, dict(self._root_ray_resolver.stats),
+                    )
         return {"example": example, "unnorm_key": unnorm_key, "state_unnorm": state_unnorm}
 
     # ── unified action -> client action dict ───────────────────────────────
 
     def _encode_action(self, pred_norm: np.ndarray, unnorm_key: str, state_unnorm: np.ndarray) -> Dict[str, np.ndarray]:
         norm = self._norm_arrays[unnorm_key]
+        if len(norm["action_offset"]) == 114:
+            return decode_action114(pred_norm, norm["action_offset"], norm["action_scale"])
         unnorm = (pred_norm * norm["action_scale"] + norm["action_offset"]).astype(np.float32)  # (T,54)
 
         left_anchor = state_unnorm[STATE_SLICES["left_xyz_rot6d"]]
@@ -373,8 +450,11 @@ class ActionServerWBCMsgpack:
                 if mtype == "get_action":
                     return_data = self.get_action(msg["obs"])
                 elif mtype in ("policy_reset", "update_dataset"):
+                    self._history_buffer.reset()
                     return_data = {}
                 elif mtype in ("policy_train", "policy_save", "policy_load", "episode_end", "obs_init"):
+                    if mtype in ("episode_end", "obs_init"):
+                        self._history_buffer.reset()
                     return_data = None
                 elif mtype == "obs_chunk":
                     # streaming obs: no response expected by the client
@@ -385,6 +465,7 @@ class ActionServerWBCMsgpack:
                 await websocket.send(packer.pack(return_data))
 
             except websockets.ConnectionClosed:
+                self._history_buffer.reset()
                 logging.info("Connection from %s closed", websocket.remote_address)
                 break
             except Exception:
@@ -415,6 +496,9 @@ def main():
     parser.add_argument("--ckpt_path", required=True, help="Path to checkpoint .pt/.safetensors")
     parser.add_argument("--instruction", default="",
                         help="Default language instruction if obs carries none (obs['instruction']/'task' override).")
+    parser.add_argument("--robot_sn", default=None, help="Default G1 robot serial number for Root-Ray (e.g. 5, 6, 8).")
+    parser.add_argument("--root_ray_max_sync_gap_ms", type=float, default=50.0,
+                        help="Maximum causal head_ts - waist_ts sync gap in ms for online Root-Ray FK.")
     parser.add_argument("--unnorm_key", default=None,
                         help="Dataset key for norm stats (auto-detected if single dataset)")
     parser.add_argument("--use_bf16", action="store_true", default=True)

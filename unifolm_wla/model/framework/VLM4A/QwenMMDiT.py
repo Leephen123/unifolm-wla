@@ -38,6 +38,7 @@ from unifolm_wla.model.modules.action_model.MMDiT_ActionHeader import (
 )
 from unifolm_wla.model.modules.action_model.MMDiT_ActionHeader import build_embodiment_map
 from unifolm_wla.model.modules.vlm import get_vlm_model
+from unifolm_wla.model.modules.vlm.prope import prepare_prope_kwargs
 from unifolm_wla.model.tools import FRAMEWORK_REGISTRY
 from unifolm_wla.training.trainer_utils.trainer_tools import resize_images
 
@@ -155,6 +156,25 @@ class QwenMMDiTDefaultConfig():
     # the per-sample robot state into VLM hidden space and scatters it onto the
     # `<|robot_state|>` token. Weights load from `load_from` (default: base_vlm)
     # under `robot_state_projector.*` keys and co-train with the VLM.
+    prope: dict = field(
+        default_factory=lambda: {
+            "enabled": False,
+            "geo_dim": 32,
+            "reference": "A",
+            "mode": "after_mrope",
+            "synthetic": False,
+        }
+    )
+    root_ray: dict = field(
+        default_factory=lambda: {
+            "enabled": False,
+            "num_frequencies": 6,
+            "hidden_dim": 256,
+            "zero_init": True,
+            "calibration_path": None,
+            "head_role": "head_left",
+        }
+    )
     robot_state_projector: dict = field(
         default_factory=lambda: {
             "enabled": False,
@@ -246,6 +266,79 @@ class Qwen_MMDiT(baseframework):
                 f"(input_dim={int(rsp_cfg.get('input_dim', 120))}, co-trained)"
             )
 
+    def _build_root_ray_kwargs(self, qwen_inputs: dict, examples: list) -> dict:
+        """Assemble dynamic pelvis-frame root-ray kwargs shared between forward() and predict_action()."""
+        vlm_iface = self.qwen_vl_interface
+        rr_cfg = getattr(vlm_iface, "root_ray_config", None)
+        if not rr_cfg or not rr_cfg.get("enabled", False):
+            return {}
+        from unifolm_wla.model.modules.vlm.root_ray import compute_head_token_starts
+
+        image_grid_thw = qwen_inputs.get("image_grid_thw")
+        if image_grid_thw is None:
+            raise ValueError("framework.root_ray.enabled=True requires image_grid_thw in qwen_inputs")
+        merge_size = int(vlm_iface.processor.image_processor.merge_size)
+        head_role = str(rr_cfg.get("head_role", "head_left"))
+        device = image_grid_thw.device
+
+        prepacked = getattr(self, "_prepacked_tensors", None)
+        if prepacked is not None and "T_root_from_rgb" in prepacked:
+            T = prepacked["T_root_from_rgb"].to(device=device, dtype=torch.float32)
+            valid = prepacked["geometry_valid"].to(device=device, dtype=torch.bool)
+        else:
+            T_list = []
+            valid_list = []
+            for idx, ex in enumerate(examples):
+                if "T_root_from_rgb" not in ex or ex["T_root_from_rgb"] is None:
+                    raise ValueError(
+                        f"framework.root_ray.enabled=True but example {idx} is missing T_root_from_rgb. "
+                        f"Pass finite pose + geometry_valid=False for invalid samples."
+                    )
+                if "geometry_valid" not in ex or ex["geometry_valid"] is None:
+                    raise ValueError(
+                        f"framework.root_ray.enabled=True but example {idx} is missing geometry_valid."
+                    )
+                T_list.append(np.asarray(ex["T_root_from_rgb"], dtype=np.float32))
+                valid_list.append(bool(ex["geometry_valid"]))
+            T = torch.from_numpy(np.stack(T_list, axis=0)).to(device=device, dtype=torch.float32)
+            valid = torch.tensor(valid_list, dtype=torch.bool, device=device)
+
+        if T.ndim != 3 or T.shape != (len(examples), 3, 4):
+            raise ValueError(f"Expected T_root_from_rgb [{len(examples)}, 3, 4], got {tuple(T.shape)}")
+        if not torch.isfinite(T).all():
+            raise ValueError("Non-finite values in T_root_from_rgb passed to root-ray encoder")
+        head_token_starts, _total_vis_tokens = compute_head_token_starts(
+            image_grid_thw, merge_size, examples, head_role=head_role
+        )
+        return {
+            "root_ray_T": T,
+            "root_ray_valid": valid,
+            "root_ray_head_token_starts": head_token_starts,
+        }
+
+    def _build_prope_kwargs(self, qwen_inputs: dict, examples: list, *, force_apply: bool = False) -> dict:
+        """Assemble per-token PRoPE kwargs shared between forward() and predict_action()."""
+        vlm_iface = self.qwen_vl_interface
+        prope_cfg = getattr(vlm_iface, "prope_config", None)
+        if not prope_cfg or not prope_cfg.get("enabled", False):
+            return {}
+        input_ids = qwen_inputs.get("input_ids")
+        image_grid_thw = qwen_inputs.get("image_grid_thw")
+        if input_ids is None or image_grid_thw is None:
+            return {}
+        image_token_id = int(vlm_iface.model.config.image_token_id)
+        merge_size = int(vlm_iface.processor.image_processor.merge_size)
+        return prepare_prope_kwargs(
+            prope_cfg=prope_cfg,
+            input_ids=input_ids,
+            image_token_id=image_token_id,
+            image_grid_thw=image_grid_thw,
+            examples=examples,
+            merge_size=merge_size,
+            force_apply=force_apply,
+            table_cache=getattr(vlm_iface, "_prope_table_cache", None),
+        )
+
     def _build_projector_state(self, examples: list) -> Optional[torch.Tensor]:
         """Clean (no-augmentation) state ⊕ mask for the VLM `<|robot_state|>` token."""
         if not self._use_state_projector:
@@ -299,10 +392,16 @@ class Qwen_MMDiT(baseframework):
         assistant_mask = qwen_inputs.pop("assistant_mask", None)
 
         robot_states = self._build_projector_state(examples)
+        prope_kwargs = self._build_prope_kwargs(
+            qwen_inputs, examples, force_apply=bool(kwargs.get("prope_force", False))
+        )
+        root_ray_kwargs = self._build_root_ray_kwargs(qwen_inputs, examples)
 
         with torch.autocast("cuda", dtype=torch.bfloat16):
             qwenvl_outputs = self.qwen_vl_interface(
                 **qwen_inputs,
+                **prope_kwargs,
+                **root_ray_kwargs,
                 robot_states=robot_states,
                 output_attentions=False,
                 output_hidden_states=True,
@@ -402,9 +501,15 @@ class Qwen_MMDiT(baseframework):
         if backbone_attention_mask is not None:
             backbone_attention_mask = backbone_attention_mask.to(dtype=torch.bool)
         robot_states = self._build_projector_state(examples)
+        prope_kwargs = self._build_prope_kwargs(
+            qwen_inputs, examples, force_apply=bool(kwargs.get("prope_force", False))
+        )
+        root_ray_kwargs = self._build_root_ray_kwargs(qwen_inputs, examples)
         with torch.autocast("cuda", dtype=torch.bfloat16):
             qwenvl_outputs = self.qwen_vl_interface(
                 **qwen_inputs,
+                **prope_kwargs,
+                **root_ray_kwargs,
                 robot_states=robot_states,
                 output_attentions=False,
                 output_hidden_states=True,
@@ -431,10 +536,12 @@ class Qwen_MMDiT(baseframework):
 
         body_type_ids = self._build_body_type_ids(examples, last_hidden.device)
 
+        initial_noise = kwargs.get("initial_noise", None)
         with torch.autocast("cuda", dtype=torch.float32):
             pred_actions = self.action_model.predict_action(
                 last_hidden, state, action_mask=action_mask,
                 encoder_attention_mask=backbone_attention_mask, body_type_ids=body_type_ids,
+                initial_noise=initial_noise,
             )
 
         normalized_actions = pred_actions.detach().cpu().numpy()

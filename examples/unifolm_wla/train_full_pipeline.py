@@ -15,22 +15,43 @@ REINITIALIZED = {"action_model.action_encoder.layer1.weight",
                  "action_model.action_decoder.layer2.weight",
                  "action_model.action_decoder.layer2.bias"}
 
+ROOT_RAY_NEW_KEYS = {
+    "qwen_vl_interface.model.root_ray_encoder.ray_mlp.0.weight",
+    "qwen_vl_interface.model.root_ray_encoder.ray_mlp.0.bias",
+    "qwen_vl_interface.model.root_ray_encoder.ray_mlp.2.weight",
+    "qwen_vl_interface.model.root_ray_encoder.ray_mlp.2.bias",
+}
+
 
 def load_base(model, path):
     from safetensors.torch import load_file
     weights = load_file(path)
     target = model.state_dict()
-    assert set(weights) == set(target), {"missing": sorted(set(target) - set(weights)),
-                                       "unexpected": sorted(set(weights) - set(target))}
-    mismatches = {k for k in weights if weights[k].shape != target[k].shape}
+    missing_from_base = set(target) - set(weights)
+    unexpected_in_base = set(weights) - set(target)
+    allowed_new = ROOT_RAY_NEW_KEYS if (getattr(model.qwen_vl_interface.model, "root_ray_encoder", None) is not None) else set()
+    assert not unexpected_in_base and missing_from_base.issubset(allowed_new), {
+        "missing": sorted(missing_from_base),
+        "unexpected": sorted(unexpected_in_base),
+        "allowed_new": sorted(allowed_new),
+    }
+    common = set(weights) & set(target)
+    mismatches = {k for k in common if weights[k].shape != target[k].shape}
     assert mismatches == REINITIALIZED, mismatches
     report = {k: {"pretrained": list(weights[k].shape), "new": list(target[k].shape)}
               for k in sorted(REINITIALIZED)}
     for k in REINITIALIZED:
         del weights[k]
     result = model.load_state_dict(weights, strict=False)
-    assert set(result.missing_keys) == REINITIALIZED and not result.unexpected_keys
-    return {"loaded_tensors": len(weights), "reinitialized": report}
+    expected_missing = REINITIALIZED | missing_from_base
+    assert set(result.missing_keys) == expected_missing and not result.unexpected_keys, (
+        result.missing_keys, result.unexpected_keys
+    )
+    return {
+        "loaded_tensors": len(weights),
+        "reinitialized": report,
+        "newly_initialized_root_ray": sorted(missing_from_base),
+    }
 
 
 def save_checkpoint(accelerator, model, out, step, epoch, batches_in_epoch):
@@ -89,7 +110,12 @@ def main():
     parser.add_argument("--resume")
     parser.add_argument("--validate-smoke", action="store_true", help="Run full validation at the final smoke step")
     parser.add_argument("--fp8-opt", action="store_true", help="Enable SM90 native FP8 training optimization suite (fp8_opt)")
+    parser.add_argument("--synthetic-check", action="store_true", help="Run standalone synthetic 4-view PRoPE verification and exit")
     args = parser.parse_args()
+    if args.synthetic_check:
+        from scripts.verify_prope_views import run_synthetic_verification
+        run_synthetic_verification(args.config, args.output)
+        return
     cfg = OmegaConf.load(args.config)
     data = cfg.datasets.vla_data
     manifest, recolor_probability = resolve_training_data(data)
@@ -133,7 +159,24 @@ def main():
     assert cfg.trainer.train_robot_state_projector
     assert cfg.trainer.save_format == "safetensors"
     assert 0 < cfg.trainer.max_train_steps <= 50000
+    from unifolm_wla.model.modules.vlm.prope import parse_prope_config
+    prope_cfg = parse_prope_config(cfg)
+    raw_prope = cfg.framework.get("prope") if "framework" in cfg else None
+    if raw_prope is not None and bool(raw_prope.get("enabled", False)):
+        assert prope_cfg["enabled"], "framework.prope.enabled=True was ignored by config parser"
     use_fp8_opt = bool(args.fp8_opt or cfg.get("training_optimization") == "fp8_opt")
+    from unifolm_wla.model.modules.vlm.root_ray import parse_root_ray_config
+    root_ray_cfg = parse_root_ray_config(cfg)
+    raw_rr = cfg.framework.get("root_ray") if "framework" in cfg else None
+    if raw_rr is not None and bool(raw_rr.get("enabled", False)):
+        assert root_ray_cfg["enabled"], "framework.root_ray.enabled=True was ignored by config parser"
+        assert not prope_cfg["enabled"], "framework.root_ray.enabled=True requires framework.prope.enabled=False"
+    if prope_cfg["enabled"] and use_fp8_opt:
+        raise ValueError(
+            "PRoPE (framework.prope.enabled=True) cannot be combined with fp8_opt "
+            "(fp8_opt/language_backbone.py bypasses standard attention). "
+            "Use BF16 training_optimization='blocks_worker' for PRoPE."
+        )
     if use_fp8_opt:
         cfg.training_optimization = "fp8_opt"
         ds_dict = {
@@ -284,11 +327,24 @@ def main():
     loader.pin_memory = True
     model, optimizer, loader = accelerator.prepare(model, optimizer, loader)
     bare_model = accelerator.unwrap_model(model)
+    if getattr(bare_model.qwen_vl_interface.model, "root_ray_encoder", None) is not None:
+        bare_model.qwen_vl_interface.model.root_ray_encoder.assert_fp32_geometry_buffers()
     if use_fp8_opt and os.environ.get("WLA_FAST_ZERO2", "1") == "1":
         install_fast_zero2_hooks(model)
     accelerator.register_for_checkpointing(scheduler)
     set_seed(cfg.seed + accelerator.process_index)
     if accelerator.is_main_process:
+        import hashlib as _hl
+        from unifolm_wla.dataloader.full_pipeline import resolve_training_data
+        sel_manifest, _ = resolve_training_data(cfg.datasets.vla_data)
+        sel_manifest_sha = _hl.sha256(Path(sel_manifest).read_bytes()).hexdigest()
+        loaded["selected_manifest_path"] = str(Path(sel_manifest).resolve())
+        loaded["selected_manifest_sha256"] = sel_manifest_sha
+        loaded["root_ray"] = dict(root_ray_cfg)
+        if root_ray_cfg["enabled"] and root_ray_cfg["calibration_path"]:
+            loaded["root_ray"]["calibration_sha256"] = _hl.sha256(
+                Path(root_ray_cfg["calibration_path"]).read_bytes()
+            ).hexdigest()
         (out / "weight-loading.json").write_text(json.dumps(loaded, indent=2))
         (out / "dataset_statistics.json").write_text(Path(cfg.datasets.vla_data.statistics_path).read_text())
     step = epoch = batches_in_epoch = 0
@@ -338,6 +394,8 @@ def main():
     max_steps = args.smoke_steps or cfg.trainer.max_train_steps
     records = []
     prompt_counts = np.zeros(4, dtype=np.int64)
+    jeans_counts = np.zeros(3, dtype=np.int64)  # [short, long, other]
+    camera_token_counts = np.zeros(4, dtype=np.int64)  # [cam0, cam1, cam2, total_visual_tokens]
     if table_appearance is not None:
         from unifolm_wla.dataloader.table_appearance import TABLE_APPEARANCES
         appearance_counts = np.zeros(len(TABLE_APPEARANCES), dtype=np.int64)
@@ -369,13 +427,11 @@ def main():
                 loss = model(batch)["action_loss"]
             with torch.profiler.record_function("backward_and_zero_optimizer"):
                 accelerator.backward(loss)
-            if not use_fp8_opt:
-                grad_norm = model.get_global_grad_norm()
             optimizer.step()
             scheduler.step()
             if use_fp8_opt:
                 clear_all_fp8_weights(bare_model)
-                grad_norm = model.get_global_grad_norm()
+            grad_norm = model.get_global_grad_norm()
             step += 1
             batches_in_epoch += 1
             if cfg.datasets.vla_data.get('history_frames', 0):
@@ -388,6 +444,20 @@ def main():
                 else:
                     for example in batch['examples']:
                         prompt_counts[names.index(example['prompt_source'])] += 1
+            if not use_fp8_opt and "examples" in batch:
+                for example in batch["examples"]:
+                    ds_low = str(example.get("dataset_name", "")).lower()
+                    if "short" in ds_low:
+                        jeans_counts[0] += 1
+                    elif "long" in ds_low:
+                        jeans_counts[1] += 1
+                    else:
+                        jeans_counts[2] += 1
+                    cids = example.get("camera_ids") or [0 for _ in (example.get("image_roles") or ())]
+                    for cid in cids:
+                        if 0 <= int(cid) < 3:
+                            camera_token_counts[int(cid)] += 140
+                        camera_token_counts[3] += 140
             if table_appearance is not None:
                 if use_fp8_opt:
                     ft = batch["fast_tensors"]
@@ -448,6 +518,21 @@ def main():
                                 f"table_appearance/{name}_fraction": count / sum(counts)
                                 for name, count in zip(TABLE_APPEARANCES, counts, strict=True)
                             })
+                if not use_fp8_opt and int(jeans_counts.sum()) > 0:
+                    jc_global = accelerator.reduce(
+                        torch.tensor(jeans_counts, device=accelerator.device), reduction="sum"
+                    ).cpu().tolist()
+                    ct_global = accelerator.reduce(
+                        torch.tensor(camera_token_counts, device=accelerator.device), reduction="sum"
+                    ).cpu().tolist()
+                    record["data/short_jeans_samples"] = int(jc_global[0])
+                    record["data/long_jeans_samples"] = int(jc_global[1])
+                    record["data/other_samples"] = int(jc_global[2])
+                    record["prope/enabled"] = bool(prope_cfg["enabled"])
+                    record["prope/cam0_tokens"] = int(ct_global[0])
+                    record["prope/cam1_tokens"] = int(ct_global[1])
+                    record["prope/cam2_tokens"] = int(ct_global[2])
+                    record["prope/total_visual_tokens"] = int(ct_global[3])
                 records.append(record)
                 if accelerator.is_main_process:
                     print(json.dumps(record), flush=True)
@@ -489,11 +574,49 @@ def main():
             report = {"status": "PASS", "rank": accelerator.process_index, "steps": step,
                       "canonical_keys": len(sd), "records": records}
         else:
+            import socket
             bare.eval()
             predicted = bare.predict_action(batch)["normalized_actions"]
             assert predicted.shape == (args.batch_size, 50, 114) and np.isfinite(predicted).all()
-            report = {"status": "PASS", "rank": accelerator.process_index, "steps": step,
-                      "prediction_shape": list(predicted.shape), "records": records}
+            jc_global = accelerator.reduce(
+                torch.tensor(jeans_counts, device=accelerator.device), reduction="sum"
+            ).cpu().tolist()
+            ct_global = accelerator.reduce(
+                torch.tensor(camera_token_counts, device=accelerator.device), reduction="sum"
+            ).cpu().tolist()
+            report = {
+                "status": "PASS",
+                "rank": accelerator.process_index,
+                "world_size": accelerator.num_processes,
+                "hostname": socket.gethostname(),
+                "synthetic": False,
+                "prope": {
+                    "enabled": bool(prope_cfg["enabled"]),
+                    "geo_dim": int(prope_cfg["geo_dim"]),
+                    "reference": str(prope_cfg["reference"]),
+                    "mode": str(prope_cfg["mode"]),
+                },
+                "steps": step,
+                "prediction_shape": list(predicted.shape),
+                "local_jeans_counts": {
+                    "short": int(jeans_counts[0]),
+                    "long": int(jeans_counts[1]),
+                    "other": int(jeans_counts[2]),
+                },
+                "global_jeans_counts": {
+                    "short": int(jc_global[0]),
+                    "long": int(jc_global[1]),
+                    "other": int(jc_global[2]),
+                    "total": int(sum(jc_global)),
+                },
+                "global_camera_tokens": {
+                    "cam0": int(ct_global[0]),
+                    "cam1": int(ct_global[1]),
+                    "cam2": int(ct_global[2]),
+                    "total_visual_tokens": int(ct_global[3]),
+                },
+                "records": records,
+            }
         (out / f"smoke-rank-{accelerator.process_index:02d}.json").write_text(json.dumps(report, indent=2))
     if validation:
         log_validation(validation.close())

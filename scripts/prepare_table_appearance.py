@@ -227,16 +227,26 @@ def main():
         raise ValueError("Expected a nonempty front_head manifest with attached masks.")
     digest = hashlib.sha256(manifest_bytes).hexdigest()
     groups = defaultdict(list)
+    masked_episodes = []
+    skipped_missing_mask_episodes = 0
+    skipped_missing_mask_frames = 0
     for entry in manifest["episodes"]:
         if not entry.get("mpds_path"):
             raise ValueError(
                 "Branch 'main' only supports MPDS episodes with 'mpds_path'; "
                 f"episode {entry.get('episode_index')} is missing 'mpds_path'."
             )
+        mask_pq = entry.get("background_masks_parquet")
+        if not mask_pq:
+            skipped_missing_mask_episodes += 1
+            skipped_missing_mask_frames += int(entry.get("head_video_frames", len(entry["valid_rows"])))
+            continue
+        masked_episodes.append(entry)
         source = (entry["mpds_path"], entry.get("mpds_feature_map"))
-        groups[entry["dataset"]].append((entry["episode_index"], source,
-                                         entry["background_masks_parquet"]))
-    # Preserve signatures for pre-existing tabletop caches.
+        groups[entry["dataset"]].append((entry["episode_index"], source, mask_pq))
+    if not groups:
+        raise ValueError("No episodes with background_masks_parquet found in manifest.")
+    # Preserve signatures for pre-existing tabletop caches (computed over full manifest_bytes).
     signature = f"{CACHE_VERSION}:{digest}" if args.surface == "table" else f"{CACHE_VERSION}:{digest}:floor"
     jobs = [(name, entries, root, f"{signature}:{name}", args.surface) for name, entries in groups.items()]
     stats = Counter()
@@ -247,15 +257,25 @@ def main():
             stats.update(counts)
             print(f"{i}/{len(groups)} {Path(dataset).name}: {dict(counts)}", flush=True)
     expected_frames = (
-        sum(int(e.get("head_video_frames", len(e["valid_rows"]))) for e in manifest["episodes"])
+        sum(int(e.get("head_video_frames", len(e["valid_rows"]))) for e in masked_episodes)
         if manifest.get("mpds_mode") == "delta_yaw_v2"
-        else manifest["total_frames"]
+        else (manifest["total_frames"] - skipped_missing_mask_frames)
     )
-    if stats["episodes"] != len(manifest["episodes"]) or stats["frames"] != expected_frames:
+    if stats["episodes"] != len(masked_episodes) or stats["frames"] != expected_frames:
         raise ValueError(
-            f"Appearance cache counts do not match the training manifest: {stats} (expected frames={expected_frames})."
+            f"Appearance cache counts do not match the masked training subset: {stats} "
+            f"(expected episodes={len(masked_episodes)}, frames={expected_frames})."
         )
-    index = dict(version=CACHE_VERSION, manifest_sha256=digest, surface=args.surface, datasets=len(groups), **stats)
+    index = dict(
+        version=CACHE_VERSION,
+        manifest_sha256=digest,
+        surface=args.surface,
+        datasets=len(groups),
+        total_manifest_episodes=len(manifest["episodes"]),
+        skipped_missing_mask_episodes=skipped_missing_mask_episodes,
+        skipped_missing_mask_frames=skipped_missing_mask_frames,
+        **stats,
+    )
     if stats[f"empty_{args.surface}_mask"] == stats["frames"]:
         raise ValueError(f"No {args.surface} is available in the selected dataset.")
     with tempfile.TemporaryDirectory(dir=root) as temporary:

@@ -42,6 +42,20 @@ MPDS_CAMERA_CANDIDATES: dict[str, tuple[str, ...]] = {
         "observation/images/fov_head",
         "fov_head",
     ),
+    "head_left": (
+        "camera.head_left.rgb",
+        "camera.head_left",
+        "camera/head_left/rgb",
+        "observation/images/head_left",
+        "head_left",
+    ),
+    "head_right": (
+        "camera.head_right.rgb",
+        "camera.head_right",
+        "camera/head_right/rgb",
+        "observation/images/head_right",
+        "head_right",
+    ),
     "left_hand": (
         "camera.left_hand.rgb",
         "camera.left_hand",
@@ -99,11 +113,27 @@ def _fraction_from_meta(meta_entry: dict[str, Any], default: Fraction = Fraction
     return Fraction(tb)
 
 
+def resolve_camera_roles(
+    head_camera: str = "front_head",
+    camera_roles: tuple[str, ...] | list[str] | None = None,
+) -> tuple[str, ...]:
+    """Resolve ordered MPDS camera stream roles for an episode."""
+    if camera_roles is not None:
+        roles = tuple(str(r) for r in camera_roles)
+        if not roles:
+            raise ValueError("camera_roles must be non-empty")
+        if len(set(roles)) != len(roles):
+            raise ValueError(f"Duplicate camera roles are forbidden: {roles!r}")
+        return roles
+    return (head_camera, "left_hand", "right_hand")
+
+
 def resolve_mpds_schema(
     metadata: dict[str, Any],
     head_camera: str = "front_head",
     feature_map: dict[str, str] | None = None,
     *,
+    camera_roles: tuple[str, ...] | list[str] | None = None,
     require_state_action: bool = True,
 ) -> dict[str, str]:
     """Resolve logical WLA roles to concrete MPDS feature stream names."""
@@ -129,8 +159,15 @@ def resolve_mpds_schema(
                 f"tried {candidates}, available={sorted(available)}"
             )
 
-    for cam_role in (head_camera, "left_hand", "right_hand"):
+    roles = resolve_camera_roles(head_camera, camera_roles)
+    for cam_role in roles:
         pick(cam_role, MPDS_CAMERA_CANDIDATES.get(cam_role, (cam_role,)), required=True)
+    # Reject accidental duplicate stream bindings (e.g. stereo left/right aliasing one stream).
+    cam_stream_names = [resolved[r] for r in roles]
+    if len(set(cam_stream_names)) != len(cam_stream_names):
+        raise ValueError(
+            f"Distinct camera roles {roles!r} resolved to duplicate MPDS streams: {cam_stream_names!r}"
+        )
 
     for role, cands in MPDS_FEATURE_CANDIDATES.items():
         pick(role, cands, required=False)
@@ -157,10 +194,12 @@ def _open_mpds(
     head_camera: str = "front_head",
     feature_map: dict[str, str] | None = None,
     *,
+    camera_roles: tuple[str, ...] | list[str] | None = None,
     require_state_action: bool = True,
 ):
     """Return a cached (MPDataset, schema, time_bases) tuple with single-threaded FFmpeg decoding."""
-    cache_key = f"{path}|{head_camera}|{sorted((feature_map or {}).items())}|{int(require_state_action)}"
+    roles = resolve_camera_roles(head_camera, camera_roles)
+    cache_key = f"{path}|{roles}|{sorted((feature_map or {}).items())}|{int(require_state_action)}"
     cached = _mpds_handles.get(cache_key)
     if cached is not None:
         _mpds_handles.move_to_end(cache_key)
@@ -183,6 +222,7 @@ def _open_mpds(
             meta,
             head_camera=head_camera,
             feature_map=feature_map,
+            camera_roles=roles,
             require_state_action=require_state_action,
         )
         time_bases = {
@@ -625,6 +665,14 @@ def _load_delta_yaw_cache(cache_path: str) -> dict[str, Any]:
             "cam_keys": [str(x) for x in z["cam_keys"].tolist()],
             "anchor_tasks": [str(x) for x in z["anchor_tasks"].tolist()],
         }
+        if "T_root_from_rgb" in z.files:
+            data["T_root_from_rgb"] = np.asarray(z["T_root_from_rgb"], dtype=np.float32)
+            data["geometry_valid"] = np.asarray(z["geometry_valid"], dtype=bool)
+            data["geometry_calibration_id"] = str(z["geometry_calibration_id"].item()) if "geometry_calibration_id" in z.files else ""
+            data["geometry_calibration_sha256"] = str(z["geometry_calibration_sha256"].item()) if "geometry_calibration_sha256" in z.files else ""
+            data["geometry_source_sha256"] = str(z["geometry_source_sha256"].item()) if "geometry_source_sha256" in z.files else ""
+            data["geometry_root_sn"] = str(z["geometry_root_sn"].item()) if "geometry_root_sn" in z.files else ""
+            data["geometry_head_camera_key"] = str(z["geometry_head_camera_key"].item()) if "geometry_head_camera_key" in z.files else ""
     _mpds_delta_yaw_cache[cache_path] = data
     return data
 
@@ -645,8 +693,11 @@ def inspect_delta_yaw_mpds_episode(
     delta_yaw_json_path: str | Path,
     *,
     head_camera: str = "front_head",
+    camera_roles: tuple[str, ...] | list[str] | None = None,
+    time_anchor_camera: str | None = None,
     feature_map: dict[str, str] | None = None,
     cache_npz_path: str | Path | None = None,
+    v2_extrinsics_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Inspect a paired (MPDS video container, data_root_relative_prev_yaw_6D_v2.json) episode.
 
@@ -717,16 +768,21 @@ def inspect_delta_yaw_mpds_episode(
 
     # 2. Candidate 20 Hz image anchors (first occurrence of each unique head camera ref)
     #    with consecutive-grouping validation matching split_front_and_body + candidate_centers.
+    cam_roles = resolve_camera_roles(head_camera, camera_roles)
+    anchor_cam = time_anchor_camera or cam_roles[0]
+    if anchor_cam not in cam_roles:
+        raise ValueError(f"time_anchor_camera={anchor_cam!r} not in camera_roles={cam_roles!r}")
+
     seen_head: set[str] = set()
     candidate_list: list[int] = []
     prev_head_ref: str | None = None
     for idx, row in enumerate(records):
-        head_ref = row.get(head_camera) if head_camera != "front_head" else row.get("front_head", row.get("front"))
+        head_ref = row.get(anchor_cam) if anchor_cam != "front_head" else row.get("front_head", row.get("front"))
         if not isinstance(head_ref, str) or not head_ref:
-            raise ValueError(f"Record {idx} lacks {head_camera!r} reference in {json_p}")
+            raise ValueError(f"Record {idx} lacks {anchor_cam!r} reference in {json_p}")
         if head_ref != prev_head_ref:
             if head_ref in seen_head:
-                raise ValueError(f"Non-contiguous duplicate {head_camera!r} reference {head_ref!r} in {json_p}")
+                raise ValueError(f"Non-contiguous duplicate {anchor_cam!r} reference {head_ref!r} in {json_p}")
             seen_head.add(head_ref)
             if idx + ACTION_STEPS < n_body:
                 candidate_list.append(idx)
@@ -743,7 +799,6 @@ def inspect_delta_yaw_mpds_episode(
     }
 
     # 3. Resolve exact MPDS camera streams & Fraction timestamps without decoding video pixels
-    cam_roles = (head_camera, "left_hand", "right_hand")
     from mpds.dataset import MPDataset
     from mpds.device import mp_use_device
 
@@ -755,6 +810,7 @@ def inspect_delta_yaw_mpds_episode(
                 meta,
                 head_camera=head_camera,
                 feature_map=feature_map,
+                camera_roles=cam_roles,
                 require_state_action=False,
             )
 
@@ -771,13 +827,18 @@ def inspect_delta_yaw_mpds_episode(
                 else:
                     cam_key = fallback_schema[role]
                 cam_keys.append(cam_key)
+            if len(set(cam_keys)) != len(cam_keys):
+                raise ValueError(
+                    f"Real multi-view episode {mpds_p} must have independent camera streams, got {cam_keys!r}"
+                )
 
             cam_timelines = [list(ds.select([k]).timeline) for k in cam_keys]
 
     head_video_frames = len(cam_timelines[0])
-    cam_frame_indices = np.zeros((n_retained, 3), dtype=np.int64)
-    cam_ts_num = np.zeros((n_retained, 3), dtype=np.int64)
-    cam_ts_den = np.ones((n_retained, 3), dtype=np.int64)
+    n_cams = len(cam_roles)
+    cam_frame_indices = np.zeros((n_retained, n_cams), dtype=np.int64)
+    cam_ts_num = np.zeros((n_retained, n_cams), dtype=np.int64)
+    cam_ts_den = np.ones((n_retained, n_cams), dtype=np.int64)
     anchor_tasks: list[str] = []
 
     for out_i, center in enumerate(retained_centers):
@@ -829,6 +890,81 @@ def inspect_delta_yaw_mpds_episode(
         cur_state_valid = np.zeros((0,), dtype=bool)
         valid_actions = np.zeros((0, ACTION_STEPS, 114), dtype=np.float64)
 
+    geo_arrays: dict[str, Any] = {}
+    geo_summary: dict[str, Any] | None = None
+    if v2_extrinsics_path is not None:
+        v2_p = Path(v2_extrinsics_path).resolve(strict=True)
+        v2_bytes = v2_p.read_bytes()
+        geometry = json.loads(v2_bytes.decode("utf-8"))
+        if int(geometry.get("schema_version", -1)) != 2:
+            raise ValueError(f"Expected schema_version=2 in {v2_p}, got {geometry.get('schema_version')!r}")
+        geo_head_key = str(geometry["camera"])
+        if geo_head_key not in cam_keys:
+            raise ValueError(f"Geometry camera {geo_head_key!r} not in MPDS cam_keys {cam_keys!r} ({v2_p})")
+        head_column = cam_keys.index(geo_head_key)
+        row_to_frame = geometry["row_to_front_head_frame_index"]
+        geo_frames = geometry["frames"]
+        if len(row_to_frame) != n_body:
+            raise ValueError(
+                f"Geometry row_to_front_head_frame_index length ({len(row_to_frame)}) != COLLECTING rows ({n_body}) in {v2_p}"
+            )
+        T_root_from_rgb = np.broadcast_to(np.eye(3, 4, dtype=np.float32), (n_retained, 3, 4)).copy()
+        geometry_valid = np.zeros((n_retained,), dtype=bool)
+        for r in range(n_retained):
+            center = int(centers_arr[r])
+            frame = int(cam_frame_indices[r, head_column])
+            if frame != int(row_to_frame[center]):
+                raise ValueError(
+                    f"Head frame index mismatch at cache row {r} (center {center}): "
+                    f"cache={frame} vs geometry={row_to_frame[center]} ({v2_p})"
+                )
+            f_entry = geo_frames[frame]
+            if int(f_entry["front_head_frame_index"]) != frame:
+                raise ValueError(f"Non-contiguous frames[{frame}] index in {v2_p}")
+            ts = float(cam_ts_num[r, head_column]) / float(cam_ts_den[r, head_column])
+            if abs(ts - float(f_entry["front_head_timestamp"])) > 2e-6:
+                raise ValueError(
+                    f"Head timestamp mismatch at cache row {r} frame {frame}: "
+                    f"cache={ts:.9f} vs geometry={f_entry['front_head_timestamp']:.9f} ({v2_p})"
+                )
+            if f_entry["valid"]:
+                T_full = np.asarray(f_entry["T_root_from_rgb"], dtype=np.float64)
+                if T_full.shape != (4, 4) or not np.isfinite(T_full).all():
+                    raise ValueError(f"Invalid finite 4x4 T_root_from_rgb at frame {frame} in {v2_p}")
+                if not np.allclose(T_full[3], [0.0, 0.0, 0.0, 1.0], atol=1e-6):
+                    raise ValueError(f"Non-SE3 bottom row at frame {frame} in {v2_p}")
+                T_root_from_rgb[r] = T_full[:3, :4].astype(np.float32)
+                geometry_valid[r] = True
+            else:
+                T_root_from_rgb[r] = np.eye(3, 4, dtype=np.float32)
+                geometry_valid[r] = False
+
+        import hashlib as _hashlib
+        v2_sha = _hashlib.sha256(v2_bytes).hexdigest()
+        cal_id = str(geometry.get("calibration_id", "legacy-rgb-root-v2"))
+        cal_sha = str(geometry.get("calibration_sha256", ""))
+        root_sn = str(geometry.get("root_sn", ""))
+        geo_arrays = {
+            "T_root_from_rgb": T_root_from_rgb,
+            "geometry_valid": geometry_valid,
+            "geometry_calibration_id": np.asarray(cal_id),
+            "geometry_calibration_sha256": np.asarray(cal_sha),
+            "geometry_source_sha256": np.asarray(v2_sha),
+            "geometry_root_sn": np.asarray(root_sn),
+            "geometry_head_camera_key": np.asarray(geo_head_key),
+        }
+        geo_summary = {
+            "v2_extrinsics_path": str(v2_p),
+            "v2_extrinsics_sha256": v2_sha,
+            "calibration_id": cal_id,
+            "calibration_sha256": cal_sha,
+            "root_sn": root_sn,
+            "head_column": head_column,
+            "head_camera_key": geo_head_key,
+            "valid_anchors": int(geometry_valid.sum()),
+            "invalid_anchors": int((~geometry_valid).sum()),
+        }
+
     cache_out_str: str | None = None
     if cache_npz_path is not None and n_retained > 0:
         cache_p = Path(cache_npz_path).resolve()
@@ -844,6 +980,7 @@ def inspect_delta_yaw_mpds_episode(
             cam_ts_den=cam_ts_den,
             cam_keys=np.asarray(cam_keys),
             anchor_tasks=np.asarray(anchor_tasks),
+            **geo_arrays,
         )
         cache_out_str = str(cache_p)
 
@@ -862,6 +999,7 @@ def inspect_delta_yaw_mpds_episode(
         "prompt": first_prompt,
         "body_cache": cache_out_str,
         "filter_stats": filter_stats,
+        "geometry_summary": geo_summary,
     }
 
 
@@ -870,12 +1008,15 @@ def read_mpds_sample(
     row: int,
     *,
     head_camera: str = "front_head",
+    camera_roles: tuple[str, ...] | list[str] | None = None,
+    time_anchor_camera: str | None = None,
     history_frames: int = 0,
     feature_map: dict[str, str] | None = None,
     row_timestamps: list[str] | None = None,
     layout: str | None = None,
     body_cache: str | None = None,
-) -> tuple[list[Image.Image], np.ndarray, bool, np.ndarray, np.ndarray | None, np.ndarray | None, str | None]:
+    return_geometry: bool = False,
+):
     """Read one training sample from an MPDS episode.
 
     Returns:
@@ -886,17 +1027,25 @@ def read_mpds_sample(
         if not body_cache:
             raise ValueError(f"delta_yaw_v2 MPDS entry requires mpds_body_cache: {path}")
         cache = _load_delta_yaw_cache(body_cache)
+        roles = resolve_camera_roles(head_camera, camera_roles)
         ds, _schema, time_bases = _open_mpds(
             path,
             head_camera=head_camera,
             feature_map=feature_map,
+            camera_roles=roles,
             require_state_action=False,
         )
         images: list[Image.Image] = []
         cam_keys = cache["cam_keys"]
+        if len(cam_keys) != len(roles):
+            raise ValueError(
+                f"Cached cam_keys count ({len(cam_keys)}) does not match camera_roles ({len(roles)}) in {path}"
+            )
+        if len(set(cam_keys)) != len(cam_keys):
+            raise ValueError(f"Duplicate camera stream keys in cache for {path}: {cam_keys!r}")
         ts_num = cache["cam_ts_num"][row]
         ts_den = cache["cam_ts_den"][row]
-        for ci in range(3):
+        for ci in range(len(cam_keys)):
             cam_key = cam_keys[ci]
             t_cam = Fraction(int(ts_num[ci]), int(ts_den[ci]))
             cam_tb = time_bases[cam_key]
@@ -928,10 +1077,36 @@ def read_mpds_sample(
 
         anchor_tasks = cache["anchor_tasks"]
         prompt = anchor_tasks[row] if (row < len(anchor_tasks) and anchor_tasks[row]) else None
+        if return_geometry:
+            if "T_root_from_rgb" not in cache or "geometry_valid" not in cache:
+                raise KeyError(
+                    f"Body cache {body_cache} lacks required root-ray geometry fields "
+                    f"(T_root_from_rgb / geometry_valid) for {path}"
+                )
+            T_pose = np.asarray(cache["T_root_from_rgb"][row], dtype=np.float32).copy()
+            g_valid = bool(cache["geometry_valid"][row])
+            if T_pose.shape != (3, 4) or not np.isfinite(T_pose).all():
+                raise ValueError(f"Non-finite or malformed T_root_from_rgb at row {row} in {body_cache}")
+            head_key_g = cache.get("geometry_head_camera_key") or cam_keys[0]
+            head_col = cam_keys.index(head_key_g) if head_key_g in cam_keys else 0
+            geo = {
+                "T_root_from_rgb": T_pose,
+                "geometry_valid": g_valid,
+                "calibration_id": cache.get("geometry_calibration_id", ""),
+                "calibration_sha256": cache.get("geometry_calibration_sha256", ""),
+                "root_sn": cache.get("geometry_root_sn", ""),
+                "head_frame_index": int(cache["cam_frame_indices"][row, head_col]),
+                "head_camera_key": head_key_g,
+            }
+            return images, raw_state, state_ok, action, hist_raw, hist_valid, prompt, geo
         return images, raw_state, state_ok, action, hist_raw, hist_valid, prompt
 
-    ds, schema, time_bases = _open_mpds(path, head_camera=head_camera, feature_map=feature_map)
-    head_key = schema[head_camera]
+    roles = resolve_camera_roles(head_camera, camera_roles)
+    anchor_cam = time_anchor_camera or roles[0]
+    ds, schema, time_bases = _open_mpds(
+        path, head_camera=head_camera, feature_map=feature_map, camera_roles=roles
+    )
+    head_key = schema[anchor_cam]
     head_tb = time_bases[head_key]
 
     if row_timestamps is not None:
@@ -940,9 +1115,9 @@ def read_mpds_sample(
         t = head_tb * int(row)
     t_f64 = float(t)
 
-    # 1. Decode the 3 camera frames at anchor timestamp t
+    # 1. Decode configured camera frames at anchor timestamp t
     images = []
-    for cam_role in (head_camera, "left_hand", "right_hand"):
+    for cam_role in roles:
         cam_key = schema[cam_role]
         cam_tb = time_bases[cam_key]
         raw_img = _read_single_frame_at_time(ds, cam_key, t, cam_tb)

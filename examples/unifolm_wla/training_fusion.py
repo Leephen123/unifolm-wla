@@ -8,25 +8,31 @@ from transformers.models.qwen3_vl import modeling_qwen3_vl as qwen
 from unifolm_wla.model.modules.action_model.DiT_modules import mmdit
 
 
-_CAUSAL_CACHE = {}
-
-
-def _get_causal_mask(length: int, device: torch.device) -> torch.Tensor:
-    key = (length, device)
-    mask = _CAUSAL_CACHE.get(key)
-    if mask is None:
-        mask = torch.ones((length, length), device=device, dtype=torch.bool).tril()
-        _CAUSAL_CACHE[key] = mask
-    return mask
+# Causal mask is built statelessly inside text_attention so torch.utils.checkpoint recomputation is exact.
 
 
 def text_attention(self, hidden_states, position_embeddings, attention_mask, past_key_values=None, **kwargs):
     assert past_key_values is None
+    prope_g = kwargs.pop("prope_g", None)
+    prope_g_inv = kwargs.pop("prope_g_inv", None)
+    prope_geo_dim = kwargs.pop("prope_geo_dim", None)
+
     shape = (*hidden_states.shape[:-1], -1, self.head_dim)
     q = self.q_norm(self.q_proj(hidden_states).view(shape)).transpose(1, 2)
     k = self.k_norm(self.k_proj(hidden_states).view(shape)).transpose(1, 2)
     v = self.v_proj(hidden_states).view(shape)
     q, k = qwen.apply_rotary_pos_emb(q, k, *position_embeddings)
+
+    if prope_g is not None:
+        from unifolm_wla.model.modules.vlm.prope import DEFAULT_GEO_DIM, transform as prope_transform
+        dim = int(prope_geo_dim) if prope_geo_dim is not None else int(getattr(self, "_prope_geo_dim", DEFAULT_GEO_DIM))
+        q = prope_transform(q, prope_g.transpose(-1, -2), dim=dim)
+        k = prope_transform(k, prope_g_inv, dim=dim)
+        v_h = prope_transform(v.transpose(1, 2), prope_g_inv, dim=dim)
+        v = v_h.transpose(1, 2)
+    else:
+        v_h = None
+
     if attention_mask is None:
         y = flash_attn_func(
             q.transpose(1, 2),
@@ -40,17 +46,25 @@ def text_attention(self, hidden_states, position_embeddings, attention_mask, pas
     else:
         assert attention_mask.ndim == 2
         length = hidden_states.shape[1]
-        causal = _get_causal_mask(length, q.device)
+        causal = torch.ones((length, length), device=q.device, dtype=torch.bool).tril()
         mask = causal[None, None] & attention_mask[:, None, None, :].bool()
+        v_sdpa = (v.transpose(1, 2) if v_h is None else v_h).contiguous()
+        k_sdpa = k.contiguous()
+        if q.shape[1] != k_sdpa.shape[1]:
+            rep = q.shape[1] // k_sdpa.shape[1]
+            k_sdpa = k_sdpa.repeat_interleave(rep, dim=1)
+            v_sdpa = v_sdpa.repeat_interleave(rep, dim=1)
         y = F.scaled_dot_product_attention(
-            q,
-            k,
-            v.transpose(1, 2),
+            q.contiguous(),
+            k_sdpa,
+            v_sdpa,
             attn_mask=mask,
             dropout_p=0.0,
             scale=self.scaling,
-            enable_gqa=True,
         ).transpose(1, 2)
+
+    if prope_g is not None:
+        y = prope_transform(y.transpose(1, 2), prope_g, dim=dim).transpose(1, 2)
     return self.o_proj(y.reshape(*hidden_states.shape[:-1], -1)), None
 
 
@@ -105,7 +119,8 @@ def apply_candidate(model, variant):
         if batch.get("attention_mask") is not None:
             assert batch["attention_mask"].shape == batch["input_ids"].shape
         grid = batch["image_grid_thw"]
-        assert grid.shape == (size * 3, 3) and bool((grid == grid.new_tensor([1, 20, 28])).all())
+        assert grid.ndim == 2 and grid.shape[1] == 3 and grid.shape[0] > 0
+        assert bool((grid == grid.new_tensor([1, 20, 28])).all())
         assert "assistant_mask" not in batch
         return batch
 
