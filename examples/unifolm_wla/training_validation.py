@@ -111,14 +111,15 @@ class TrainingValidation:
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="validation-cpu")
         self.pending = []
 
-    def initialize_runtime(self, model):
+    def initialize_runtime(self, model, *, lora=None):
         if not self.examples:
             return
         from examples.unifolm_wla.optimized_inference.runtime import Runtime
         bare = self.accelerator.unwrap_model(model)
         started = time.perf_counter()
         with validation_state(bare, self.accelerator.device):
-            self.runtime = Runtime(bare, self.cfg, batch_size=self.batch_size)
+            self.weight_source = lora if lora is not None else bare
+            self.runtime = Runtime(self.weight_source, self.cfg, batch_size=self.batch_size)
             self.runtime.prepare(self.prompt)
             images, states, valid = next(iter(self.inference_batches.values()))[0]
             self.runtime.images.copy_(torch.as_tensor(images.reshape(-1,320,448,3)))
@@ -138,7 +139,7 @@ class TrainingValidation:
                 block.txt_mod_cache.zero_()
             changed = self.runtime.infer(images, states, valid, seed=int(self.cfg.validation.seed))
             assert not np.array_equal(before, changed), "Captured inference ignored changed weights/caches"
-            self.runtime.refresh(bare)
+            self.runtime.refresh(self.weight_source)
             after = self.runtime.infer(images, states, valid, seed=int(self.cfg.validation.seed))
             np.testing.assert_array_equal(before, after)
         write_json(self.out / f"runtime-rank-{self.accelerator.process_index}.json",
@@ -156,7 +157,7 @@ class TrainingValidation:
         raw = {}
         with validation_state(bare, accelerator.device):
             if self.runtime is not None:
-                self.runtime.refresh(bare)
+                self.runtime.refresh(self.weight_source)
             for eid, examples in self.examples.items():
                 predictions, losses = [], []
                 for start in range(0, len(examples), self.batch_size):

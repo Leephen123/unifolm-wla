@@ -412,16 +412,22 @@ class BatchMixSampler(Sampler):
 
 
 class LongShortMixSampler(BatchMixSampler):
-    """Take equal long/short counts in every global batch, including short mistakes."""
+    """Take configured long/short proportions in every global batch, including short mistakes."""
 
     def __init__(self, dataset, config, seed, global_batch):
         self.seed, self.epoch, self.global_batch = int(seed), 0, int(global_batch)
         names = ("original_long", "original_short")
         fractions = config["source_fractions"]
-        if set(fractions) != set(names) or any(Fraction(str(fractions[n])) != Fraction(1, 2) for n in names):
-            raise ValueError("Long/short batch sampling requires exactly two source fractions of 0.5.")
-        if self.global_batch < 2 or self.global_batch % 2:
-            raise ValueError("Equal long/short batches require a positive even global batch size.")
+        if set(fractions) != set(names) or "original_fraction" in config:
+            raise ValueError(f"source_fractions must contain exactly {names}; omit original_fraction.")
+        weights = [Fraction(str(fractions[n])) for n in names]
+        if sum(weights) != 1 or any(w <= 0 for w in weights):
+            raise ValueError("Long/short source fractions must be positive and sum to 1.")
+        long_count = round(weights[0] * self.global_batch)
+        if not 0 < long_count < self.global_batch:
+            raise ValueError("Rounded long/short counts must both be positive in each global batch.")
+        self.counts = (long_count, self.global_batch - long_count)
+        self.batch_counts = [self.counts]
         pools = ([], [])
         starts = np.r_[0, dataset.ends[:-1]]
         categories = ("fold_the_long_jeans", "fold_the_short_jeans")
@@ -433,12 +439,11 @@ class LongShortMixSampler(BatchMixSampler):
         self.indices = tuple(torch.cat(p) if p else torch.empty(0, dtype=torch.int64) for p in pools)
         if any(len(p) == 0 for p in self.indices):
             raise ValueError("Long/short batch sampling requires both nonempty pools.")
-        count = self.global_batch // 2
-        self.counts = (count, count)
-        self.batch_counts = [self.counts]
-        self.batches = (max(map(len, self.indices)) + count - 1) // count
-        self.summary = {name: {"available": len(pool), "per_global_batch": count}
-                        for name, pool in zip(names, self.indices)}
+        # Cover both pools at their respective sampling rates.
+        self.batches = max((len(pool) + count - 1) // count
+                           for pool, count in zip(self.indices, self.counts))
+        self.summary = {name: {"available": len(pool), "fraction": float(weight), "per_global_batch": count}
+                        for name, pool, weight, count in zip(names, self.indices, weights, self.counts)}
 
 
 class FourSourceMixSampler(BatchMixSampler):
@@ -452,8 +457,8 @@ class FourSourceMixSampler(BatchMixSampler):
         if set(fractions) != set(names) or "original_fraction" in config:
             raise ValueError(f"source_fractions must contain exactly {names}; omit original_fraction.")
         weights = [Fraction(str(fractions[n])) for n in names]
-        if sum(weights) != 1 or any(w <= 0 for w in weights) or weights[0] != weights[1]:
-            raise ValueError("Source fractions must be positive, sum to 1, and give equal original long/short weights.")
+        if sum(weights) != 1 or any(w <= 0 for w in weights[:3]) or weights[3] < 0:
+            raise ValueError("Require positive long/short weights, positive teleop, nonnegative hil_model and sum 1.")
         scope = config["hil_teleop_scope"]
         if scope not in ("anchor", "full_chunk"):
             raise ValueError("hil_teleop_scope must be anchor or full_chunk.")
@@ -475,13 +480,28 @@ class FourSourceMixSampler(BatchMixSampler):
             else:
                 raise ValueError(f"Unknown sampling category: {category}")
         self.indices = tuple(torch.cat(p) if p else torch.empty(0, dtype=torch.int64) for p in pools)
-        if any(len(p) == 0 for p in self.indices):
-            raise ValueError("Four-source sampling requires nonempty original long/short and HIL teleop/model pools.")
+        if any(w and not len(p) for w, p in zip(weights, self.indices)):
+            raise ValueError("Each positive source fraction requires a nonempty pool.")
         targets = [w*self.global_batch for w in weights]
         period = lcm(*(t.denominator for t in targets))
         remaining_human, remaining_model = (int(targets[i]*period) for i in (2, 3))
         self.batch_counts = []
         for step in range(period):
+            if weights[3] == 0 or weights[0] != weights[1]:
+                # Split cumulative counts, so rounding never changes the cycle totals.
+                human = round((step+1)*targets[2]) - round(step*targets[2])
+                previous = step*self.global_batch - round(step*targets[2])
+                available = self.global_batch - human
+                model_share = weights[3] / (1 - weights[2])
+                model = round((previous+available)*model_share) - round(previous*model_share)
+                demos = available - model
+                previous -= round(previous*model_share)
+                long_share = weights[0] / (weights[0] + weights[1])
+                long_count = round((previous+demos)*long_share) - round(previous*long_share)
+                self.batch_counts.append((long_count, demos-long_count, human, model))
+                remaining_human -= human
+                remaining_model -= model
+                continue
             pair = round((step+1)*targets[0]) - round(step*targets[0])
             available = self.global_batch - 2*pair
             lo, hi = max(0, available-remaining_human), min(available, remaining_model)
@@ -493,8 +513,10 @@ class FourSourceMixSampler(BatchMixSampler):
             remaining_human -= human
             remaining_model -= model
         assert remaining_human == remaining_model == 0
-        per_cycle = int(targets[0]*period)
-        self.batches = ((max(map(len, self.indices[:2])) + per_cycle-1)//per_cycle)*period
+        per_cycle = [int(target*period) for target in targets]
+        assert [sum(column) for column in zip(*self.batch_counts)] == per_cycle
+        self.batches = max((len(pool)+count-1)//count for pool, count in
+                           zip(self.indices[:2], per_cycle[:2])) * period
         self.summary = {n: {"available": len(p), "fraction": float(w),
                            "average_per_global_batch": float(t)}
                         for n,p,w,t in zip(names,self.indices,weights,targets)}

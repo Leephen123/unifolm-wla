@@ -41,16 +41,20 @@ def load_base(model, path):
     return {"loaded_tensors": len(weights), "reinitialized": report}
 
 
-def save_checkpoint(accelerator, model, out, step, epoch, batches_in_epoch):
+def save_checkpoint(accelerator, model, out, step, epoch, batches_in_epoch, lora=None, lora_config=None):
     from safetensors.torch import save_file
     folder = out / "checkpoints" / str(step)
     # All ranks participate: this saves ZeRO optimizer partitions and RNG state.
     accelerator.save_state(str(folder), safe_serialization=True)
     state_dict = accelerator.get_state_dict(model)
     if accelerator.is_main_process:
+        if lora is not None:
+            state_dict = lora.export(folder, state_dict)
         save_file({k: v.detach().cpu().contiguous() for k, v in state_dict.items()}, str(folder / "model.safetensors"))
-        (folder / "progress.json").write_text(json.dumps({"step": step, "epoch": epoch,
-                                                         "batches_in_epoch": batches_in_epoch}))
+        progress = dict(step=step, epoch=epoch, batches_in_epoch=batches_in_epoch)
+        if lora is not None:
+            progress["lora"] = lora_config
+        (folder / "progress.json").write_text(json.dumps(progress))
         (folder / "COMPLETE").touch()
         # Keep DeepSpeed model/optimizer and RNG states only for the newest checkpoint.
         for old in (out / "checkpoints").iterdir():
@@ -129,7 +133,18 @@ def main():
     assert not args.profile or args.smoke_steps >= 8
     assert not args.random_init or (args.smoke_steps > 0 and not args.resume)
     assert cfg.trainer.gradient_accumulation_steps == 1
-    assert cfg.trainer.train_robot_state_projector
+    lora_config = None
+    if cfg.trainer.get("lora", {}).get("enabled", False):
+        lora_config = OmegaConf.to_container(cfg.trainer.lora, resolve=True)
+        cfg.trainer.freeze_vlm = True
+        cfg.trainer.train_robot_state_projector = False
+    else:
+        assert cfg.trainer.train_robot_state_projector
+    if args.resume:
+        from examples.unifolm_wla.action_lora import check_resume
+        resume = Path(args.resume)
+        assert (resume / "COMPLETE").exists()
+        progress = check_resume(resume, lora_config)
     assert cfg.trainer.save_format == "safetensors"
     assert 0 < cfg.trainer.max_train_steps <= 100000
     plugin = DeepSpeedPlugin(zero_stage=2, gradient_accumulation_steps=1,
@@ -151,8 +166,15 @@ def main():
     accelerator.wait_for_everyone()
     model = build_framework(cfg)
     loaded = load_base(model, cfg.trainer.pretrained_checkpoint)
-    model.qwen_vl_interface.requires_grad_(not cfg.trainer.freeze_vlm)
-    model.qwen_vl_interface.model.robot_state_projector.requires_grad_(True)
+    lora = None
+    if lora_config is not None:
+        from examples.unifolm_wla.action_lora import ActionLoRA
+        if loaded["reinitialized"]:
+            raise ValueError("LoRA requires a trained 114-D checkpoint. Cannot freeze randomly initialized action layers.")
+        lora = ActionLoRA(model, lora_config)
+    else:
+        model.qwen_vl_interface.requires_grad_(not cfg.trainer.freeze_vlm)
+        model.qwen_vl_interface.model.robot_state_projector.requires_grad_(True)
     if cfg.trainer.gradient_checkpointing:
         model.qwen_vl_interface.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     model.qwen_vl_interface.model.config.use_cache = False
@@ -180,13 +202,16 @@ def main():
         instrument(model.qwen_vl_interface, "VLM_forward")
         instrument(model.action_model, "MMDiT_forward")
     trainable = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
-    if cfg.trainer.freeze_vlm:
+    if lora is not None:
+        lora.check_trainable()
+    elif cfg.trainer.freeze_vlm:
         assert all(n.startswith("action_model.") or "robot_state_projector" in n for n, p in trainable)
     else:
         assert all(p.requires_grad for p in model.parameters())
     if accelerator.is_main_process:
         (out / "trainable-parameters.json").write_text(json.dumps({
             "freeze_vlm": cfg.trainer.freeze_vlm,
+            "lora_layers": len(lora.scales) if lora else 0,
             "total": sum(p.numel() for p in model.parameters()),
             "trainable": sum(p.numel() for _, p in trainable),
             "vlm_trainable": sum(p.numel() for n, p in trainable if n.startswith("qwen_vl_interface.")),
@@ -207,9 +232,6 @@ def main():
         (out / "dataset_statistics.json").write_text(Path(cfg.datasets.vla_data.statistics_path).read_text())
     step = epoch = batches_in_epoch = 0
     if args.resume:
-        resume = Path(args.resume)
-        assert (resume / "COMPLETE").exists()
-        progress = json.loads((resume / "progress.json").read_text())
         accelerator.load_state(str(resume))
         step, epoch, batches_in_epoch = progress["step"], progress["epoch"], progress["batches_in_epoch"]
     run = None
@@ -231,7 +253,7 @@ def main():
     if cfg.validation.enabled and (not args.smoke_steps or args.validate_smoke):
         from examples.unifolm_wla.training_validation import TrainingValidation
         validation = TrainingValidation(cfg, accelerator, out)
-        validation.initialize_runtime(model)
+        validation.initialize_runtime(model, lora=lora)
         accelerator.wait_for_everyone()
 
     from examples.unifolm_wla.checkpoint_retention import prune_checkpoints
@@ -242,7 +264,8 @@ def main():
                 f.write(json.dumps(result) + "\n")
             if run:
                 run.log(result)
-            prune_checkpoints(out, top_k=int(cfg.get("checkpoint_retention", {}).get("top_k", 20)))
+            if not args.smoke_steps:
+                prune_checkpoints(out, top_k=int(cfg.get("checkpoint_retention", {}).get("top_k", 20)))
 
     max_steps = args.smoke_steps or cfg.trainer.max_train_steps
     records = []
@@ -346,7 +369,7 @@ def main():
                     if run and (step == 1 or step % cfg.trainer.logging_frequency == 0):
                         run.log(record)
             if not args.smoke_steps and (step % cfg.trainer.save_interval == 0 or step == max_steps):
-                save_checkpoint(accelerator, model, out, step, epoch, batches_in_epoch)
+                save_checkpoint(accelerator, model, out, step, epoch, batches_in_epoch, lora, lora_config)
             if validation and (step % cfg.validation.interval == 0 or step == max_steps):
                 validation.infer(model, step)
             if step == 3 or step % cfg.trainer.save_interval == 0 or step == max_steps:
